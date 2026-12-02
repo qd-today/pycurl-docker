@@ -17,6 +17,11 @@
 ``--require-lib`` 是可重复的模式列表，断言修复后 ``pycurl.libs/`` 里确实收进了这些库。
 wheel 只「能 import」不代表自包含：库可能仍从系统路径解析，换到干净镜像里才炸。这条
 断言把「哪些库必须进 wheel」写成构建期契约（两条线各自的差异也在这里体现）。
+
+``--expect-arch`` 是 armv6 的复核层。auditwheel 经仓库补丁后能自己产出
+``musllinux_1_2_armv6l``，但它区分不了 armv6 与 armv7 的 ELF（同一 EM_ARM、同一 armhf
+解释器名），所以「标签对」并不等于「机器码能在 ARM1176 上跑」。这里读每个 32 位 ARM ELF 的
+``Tag_CPU_arch``，要求全部低于 v7 —— 标签由工具产出，指令集由断言兜底。
 """
 
 from __future__ import annotations
@@ -25,11 +30,22 @@ import argparse
 import fnmatch
 import hashlib
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import zipfile
 from pathlib import Path
+
+# ARM EABI 的 Tag_CPU_arch 取值中，v7 及以后（含 v7E-M / v8）的二进制无法在 ARMv6 上执行。
+# 注意 6=v6、7=v6KZ、8=v6T2、9=v6K 都是 v6 家族：Alpine armhf 的 gcc 默认产出 v6KZ，
+# 所以判据必须是「不低于 v7」，不能写成「等于 v6」。
+ARM_ARCH_V7 = 10
+ARM_ARCH_NAMES = {
+    0: "Pre-v4", 1: "v4", 2: "v4T", 3: "v5T", 4: "v5TE", 5: "v5TEJ",
+    6: "v6", 7: "v6KZ", 8: "v6T2", 9: "v6K", 10: "v7", 11: "v6-M",
+    12: "v6S-M", 13: "v7E-M", 14: "v8",
+}
 
 
 def die(message: str) -> int:
@@ -83,7 +99,120 @@ def report(wheel: Path) -> None:
         print(f"  {name:48s} {size / 1024 / 1024:8.2f} MiB")
 
 
-def from_wheel_dir(src_dir: Path, out_dir: Path, expect_version: str, patterns: list[str]) -> int:
+def _uleb(data: bytes, i: int) -> tuple[int, int]:
+    value = shift = 0
+    while True:
+        byte = data[i]
+        i += 1
+        value |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return value, i
+        shift += 7
+
+
+def arm_cpu_arch(data: bytes) -> int | None:
+    """返回 32 位 ARM ELF 的 ``Tag_CPU_arch``；非 ARM32 ELF（如 aarch64）返回 ``None``。"""
+    if data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
+        return None
+    if struct.unpack_from("<H", data, 0x12)[0] != 40:  # EM_ARM
+        return None
+    shoff = struct.unpack_from("<I", data, 0x20)[0]
+    shentsize = struct.unpack_from("<H", data, 0x2E)[0]
+    shnum = struct.unpack_from("<H", data, 0x30)[0]
+    shstrndx = struct.unpack_from("<H", data, 0x32)[0]
+    if not shoff or not shentsize or not shnum or shstrndx >= shnum:
+        return None
+    sections = [struct.unpack_from("<IIIIII", data, shoff + n * shentsize) for n in range(shnum)]
+    strtab = sections[shstrndx][4]
+    raw = None
+    for name_off, _, _, _, off, size in sections:
+        end = data.index(b"\0", strtab + name_off)
+        if data[strtab + name_off:end] == b".ARM.attributes":
+            raw = data[off:off + size]
+            break
+    if raw is None:
+        return None
+
+    # 段布局：1 字节版本 'A'，随后若干个 (长度, 厂商名 NUL, 子段...)。
+    # 子段内部先是一个作用域 tag（1 = Tag_File），再是长度，然后才是属性对。
+    pos = 1
+    while pos + 4 <= len(raw):
+        sub_len = struct.unpack_from("<I", raw, pos)[0]
+        if sub_len < 5:
+            break
+        sub = raw[pos + 4:pos + sub_len]
+        vendor_end = sub.index(b"\0")
+        if sub[:vendor_end] == b"aeabi":
+            q = vendor_end + 1
+            while q + 5 <= len(sub):
+                _, q = _uleb(sub, q)  # 作用域 tag
+                length = struct.unpack_from("<I", sub, q)[0]
+                if length < 5:
+                    break
+                s, end = q + 4, min(q + length, len(sub))
+                while s < end:
+                    tag, s = _uleb(sub, s)
+                    if tag in {4, 5, 32, 65, 67}:  # 值是 NUL 结尾字符串
+                        s = sub.index(b"\0", s) + 1
+                        continue
+                    value, s = _uleb(sub, s)
+                    if tag == 6:  # Tag_CPU_arch
+                        return value
+                q += length
+        pos += sub_len
+    return None
+
+
+def assert_instruction_set(wheel: Path, arch: str) -> int:
+    """断言 wheel 里的原生对象都跑得动在 ``arch`` 上；返回检查过的文件数。"""
+    if arch != "armv6l":
+        # 目前只有 armv6 需要这一步：它的上限不是「等于某值」，而是「低于 v7」。
+        return 0
+    checked = 0
+    with zipfile.ZipFile(wheel) as zf:
+        for info in zf.infolist():
+            if ".so" not in Path(info.filename).name:
+                continue
+            arch = arm_cpu_arch(zf.read(info))
+            if arch is None:
+                continue  # 非 ARM32（纯 Python、aarch64 等），与本次断言无关
+            checked += 1
+            if arch >= ARM_ARCH_V7:
+                raise SystemExit(
+                    f"错误: {info.filename} 的 Tag_CPU_arch = {ARM_ARCH_NAMES.get(arch, arch)}，"
+                    f"高于 {arch} 能执行的指令集"
+                )
+    if not checked:
+        raise SystemExit(f"错误: {wheel.name} 里没有可检查的 32 位 ARM ELF，无法确认 {arch}")
+    return checked
+
+
+def assert_platform(wheel: Path, arch: str) -> None:
+    """断言 wheel 的平台标签就是 ``arch`` 结尾，并复核其中的原生对象真能跑在该架构上。
+
+    标签由 auditwheel 产出，这里只做复核：auditwheel 区分不了 armv6 与 armv7 的 ELF
+    （同一个 EM_ARM、同一个 armhf 解释器名），能证明「真的是 v6」的只有 build attributes。
+    """
+    filename = wheel.name[: -len(".whl")]
+    try:
+        _, plat = filename.rsplit("-", 1)
+    except ValueError:
+        raise SystemExit(f"错误: 无法解析 wheel 文件名 {wheel.name}")
+    if not plat.endswith(f"_{arch}"):
+        raise SystemExit(
+            f"错误: {wheel.name} 的平台标签不是 _{arch} —— 构建环境的 uname 没被定成目标架构？"
+        )
+    checked = assert_instruction_set(wheel, arch)
+    print(f"平台标签与指令集: {plat} / {checked} 个 ARM32 对象不高于 {arch}")
+
+
+def from_wheel_dir(
+    src_dir: Path,
+    out_dir: Path,
+    expect_version: str,
+    patterns: list[str],
+    expect_arch: str = "",
+) -> int:
     wheels = sorted(src_dir.glob("*.whl"))
     if len(wheels) != 1:
         return die(f"期望 {src_dir} 里恰好 1 个 wheel, 实际 {len(wheels)}: {wheels}")
@@ -104,6 +233,8 @@ def from_wheel_dir(src_dir: Path, out_dir: Path, expect_version: str, patterns: 
         return die(f"{wheel.name} 的版本不是 {expect_version}")
 
     assert_self_contained(wheel, patterns)
+    if expect_arch:
+        assert_platform(wheel, expect_arch)
     report(wheel)
     return 0
 
@@ -203,6 +334,13 @@ def main() -> int:
         default="",
         help="断言产出的版本，防止 PYCURL_VERSION 与 wheel 名不一致",
     )
+    ap.add_argument(
+        "--expect-arch",
+        default="",
+        metavar="ARCH",
+        help="断言产物的平台标签以该架构结尾（如 armv6l），并复核包内 ARM32 ELF 的指令集；"
+             "armv6 构建靠它兜住「标签对但机器码是 v7」",
+    )
     args = ap.parse_args()
 
     if bool(args.wheel_dir) == bool(args.emit_index):
@@ -213,7 +351,9 @@ def main() -> int:
         if args.compliance:
             run_compliance(out_dir, args.deny_lib, args.allow_unknown)
         return emit_index(out_dir)
-    return from_wheel_dir(Path(args.wheel_dir).resolve(), out_dir, args.expect_version, args.require_lib)
+    return from_wheel_dir(
+        Path(args.wheel_dir).resolve(), out_dir, args.expect_version, args.require_lib, args.expect_arch
+    )
 
 
 if __name__ == "__main__":

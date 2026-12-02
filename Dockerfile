@@ -30,6 +30,8 @@ ARG CURL_VERSION=8.23.0
 ARG NGTCP2_VERSION=1.25.0
 ARG NGHTTP3_VERSION=1.18.0
 ARG AUDITWHEEL_VERSION=6.8.2
+# 自动平台参数要在每个 stage 内重新声明才能用于 RUN
+ARG TARGETVARIANT
 
 LABEL maintainer="a76yyyy <q981331502@163.com>"
 LABEL org.opencontainers.image.source=https://github.com/qd-today/pycurl-docker
@@ -49,12 +51,6 @@ RUN apk add --no-cache \
         zstd-dev c-ares-dev libpsl-dev \
         python3 python3-dev py3-pip py3-setuptools py3-wheel \
         patchelf
-
-RUN set -eux; \
-    if [ -n "${PIP_MIRROR}" ]; then pip_args="-i ${PIP_MIRROR}"; else pip_args=""; fi; \
-    python3 -m pip install --no-cache-dir --break-system-packages \
-        ${pip_args} "auditwheel==${AUDITWHEEL_VERSION}"; \
-    python3 -m auditwheel --version
 
 # --prefix=/usr --libdir=lib：装进系统路径，auditwheel 才能在默认搜索路径里定位到它们
 RUN set -eux; \
@@ -108,11 +104,48 @@ RUN set -eux; \
 # auditwheel 改标签。--no-build-isolation：用 apk 的 setuptools/wheel，不去 PyPI 再取一遍
 # 合规模块与许可证全文：pack_wheel.py 在收尾（--compliance）时按同目录 import。
 # 只进构建阶段，运行镜像里没有这些文件。
+#
+# armv6 有两件事要做，都只影响这一条线：
+#   1) 打补丁的 auditwheel。它的 Architecture 枚举里没有 armv6l，detect() 直接抛 ValueError，
+#      连 repair --help 都起不来。补丁随仓库走（patches/）、按 AUDITWHEEL_VERSION 固定，
+#      改四处：加枚举、补 musllinux 策略的 armv6l 符号表、补 libc soname 映射（Alpine armhf
+#      的 soname 是 libc.musl-armhf.so.1）、放行「目标 armv6l 却读到 armv7l ELF 头」的情况
+#      ——后两者源于 armv6 与 armv7 共用同一 EM_ARM 和解释器名，工具无从区分。
+#      从 sdist 装不用 --no-build-isolation：版本由 setuptools_scm 定，apk 里没有它。
+#   2) 让 QEMU 按真实 CPU 模拟（见下面那条 RUN）。bdist_wheel 的标签取自
+#      sysconfig.get_platform()，默认 QEMU 会报 armv7l，产出的就是 musllinux_1_2_armv7l
+#      ——一个会让 Pi Zero 装上用不了的二进制的标签。定成 armv6 后标签由 auditwheel 正常产出，
+#      pack_wheel.py 再用 --expect-arch 复核。编译本身不依赖它：Alpine armhf 的 gcc 默认
+#      就是 -march=armv6，标签与指令集是两件事，两件都要对。
+#
+# 这一段放在编译之后，是为了让改补丁不失效 nghttp3 / ngtcp2 / curl 的编译缓存。
+COPY patches /patches
+
+RUN set -eux; \
+    if [ -n "${PIP_MIRROR}" ]; then pip_args="-i ${PIP_MIRROR}"; else pip_args=""; fi; \
+    if [ "${TARGETVARIANT}" = "v6" ]; then \
+        python3 -m pip download --no-cache-dir --no-deps --no-binary=:all: \
+            ${pip_args} -d /tmp/aw "auditwheel==${AUDITWHEEL_VERSION}"; \
+        tar -C /tmp -xzf /tmp/aw/auditwheel-*.tar.gz; \
+        cd /tmp/auditwheel-${AUDITWHEEL_VERSION}; \
+        patch -p1 < /patches/0001-support-musllinux-armv6l.patch; \
+        python3 -m pip install --no-cache-dir --break-system-packages \
+            ${pip_args} .; \
+        cd /; rm -rf /tmp/aw /tmp/auditwheel-${AUDITWHEEL_VERSION}; \
+    else \
+        python3 -m pip install --no-cache-dir --break-system-packages \
+            ${pip_args} "auditwheel==${AUDITWHEEL_VERSION}"; \
+    fi; \
+    python3 -m auditwheel --version
+
 COPY src/pack_wheel.py src/compliance.py /usr/local/bin/
 COPY src/licenses /usr/local/share/qdpack/licenses
 
 RUN set -eux; \
     if [ -n "${PIP_MIRROR}" ]; then pip_args="-i ${PIP_MIRROR}"; else pip_args=""; fi; \
+    arch_args=""; \
+    [ "${TARGETVARIANT}" != "v6" ] || arch_args="--expect-arch armv6l"; \
+    if [ "${TARGETVARIANT}" = "v6" ]; then export QEMU_CPU=arm1176; fi; \
     PYCURL_SSL_LIBRARY=openssl \
     python3 -m pip wheel --no-cache-dir --no-build-isolation --no-deps \
         ${pip_args} --wheel-dir /raw "pycurl==${PYCURL_VERSION}"; \
@@ -120,6 +153,7 @@ RUN set -eux; \
         --wheel-dir /raw \
         --out-dir /wheels \
         --expect-version "${PYCURL_VERSION}" \
+        ${arch_args} \
         --require-lib 'libcurl*.so.4*' \
         --require-lib 'libssl*.so.3*' \
         --require-lib 'libcrypto*.so.3*' \
@@ -144,6 +178,8 @@ RUN set -eux; \
 
 # 自检装的就是刚编出的那一个 wheel：用 --no-index 是有意的——不给索引参与的机会，
 # 确保验证的就是这个产物本身。与 runtime 的消费方式（extra-index）无关。
+# armv6 这一步同样要把 QEMU 定到 arm1176：wheel 已按真实指令集打过 armv6l 标签，而 pip
+# 在默认 QEMU 下自称 armv7l，会判定「没有可安装的版本」——自检失败恰恰说明标签生效了。
 # 注释必须写在 RUN 之前：Docker 把续行拼成一行，行内 # 会把后面的命令整段注释掉，
 # 自检步骤必须整条独立，否则整段会被静默跳过。
 # 自编库的版本在这里落盘，compliance.py 从 /wheels/component-versions 读，不再靠
@@ -161,6 +197,7 @@ RUN set -eux; \
     sha256sum ./*.whl > SHA256SUMS; \
     ls -l; \
     cat SHA256SUMS; \
+    if [ "${TARGETVARIANT}" = "v6" ]; then export QEMU_CPU=arm1176; fi; \
     python3 -m pip install --no-cache-dir --break-system-packages \
         --no-index --find-links /wheels "pycurl==${PYCURL_VERSION}"; \
     python3 -c "import pycurl; assert pycurl.version_info()[4] & pycurl.CURL_VERSION_HTTP3"
@@ -243,10 +280,15 @@ RUN if [ -n "${APK_MIRROR}" ]; then \
 #
 # --extra-index-url 指向 wheelhouse 的 PEP 503 索引，--index-url 保底走 PyPI：
 # 本地有同名包一定优先（实测过）。--no-cache：否则解压副本会留在镜像层里。
-# 统一用 uv：runtime 组装在 x86_64 上跑（见 wheelsrc 那段说明），QEMU 模拟 armv6 时
-# Python 报 linux-armv7l，与 wheel 的 musllinux_1_2_armv7l 匹配，uv 装 1-2 秒完成。
+# 统一用 uv：runtime 组装在 x86_64 上跑（见 wheelsrc 那段说明）。
+#
+# armv6 这一层要把 QEMU 的 CPU 模型定到 arm1176：wheel 的标签已经是按真实指令集打过的
+# musllinux_1_2_armv6l，而 QEMU 默认模拟「能模拟的全部特性」，uv 会自称 armv7l 并拒装
+# 这个 wheel（回落到 PyPI 的 sdist，缺 curl-config 直接失败）。QEMU_CPU 只对 RUN 内新起的
+# 进程生效，所以必须写在 uv 之前。
 RUN --mount=type=bind,from=wheelsrc,source=wheels,target=/w \
     set -eux; \
+    if [ "${TARGETVARIANT}" = "v6" ]; then export QEMU_CPU=arm1176; fi; \
     apk add --no-cache $(cat /w/system-packages.txt) uv; \
     uv pip install --system --break-system-packages --no-cache --no-compile-bytecode \
         --index-url "${PIP_MIRROR:-https://pypi.org/simple}" \

@@ -50,12 +50,6 @@ RUN apk add --no-cache \
         git python3 python3-dev py3-pip py3-setuptools py3-wheel \
         patchelf
 
-RUN set -eux; \
-    if [ -n "${PIP_MIRROR}" ]; then pip_args="-i ${PIP_MIRROR}"; else pip_args=""; fi; \
-    python3 -m pip install --no-cache-dir --break-system-packages \
-        ${pip_args} "auditwheel==${AUDITWHEEL_VERSION}"; \
-    python3 -m auditwheel --version
-
 # armv6 无 NEON，BoringSSL 的汇编不可用，需关掉（不影响 TLS 指纹）
 RUN set -eux; \
     git init -q /curl-impersonate; \
@@ -91,11 +85,40 @@ RUN set -eux; \
 
 # 合规模块与许可证全文：pack_wheel.py 在收尾（--compliance）时按同目录 import，
 # 许可证正文从 /usr/local/share/qdpack/licenses 取（缺一份会直接报错，属义务的一部分）。
+# armv6 需要打补丁的 auditwheel：Architecture 枚举里没有 armv6l，detect() 直接抛
+# ValueError。补丁随仓库走（patches/）、按 AUDITWHEEL_VERSION 固定，改四处：加枚举、
+# 补 musllinux 策略的 armv6l 符号表、补 libc soname 映射（Alpine armhf 的 soname 是
+# libc.musl-armhf.so.1）、放行「目标 armv6l 却读到 armv7l ELF 头」的情况——后两者源于
+# armv6 与 armv7 共用同一 EM_ARM 和解释器名。从 sdist 装不用 --no-build-isolation：
+# 版本由 setuptools_scm 定，apk 里没有它。
+# 放在编译之后：改补丁不失效 curl-impersonate 的编译缓存。
+COPY patches /patches
+
+RUN set -eux; \
+    if [ -n "${PIP_MIRROR}" ]; then pip_args="-i ${PIP_MIRROR}"; else pip_args=""; fi; \
+    if [ "${TARGETVARIANT}" = "v6" ]; then \
+        python3 -m pip download --no-cache-dir --no-deps --no-binary=:all: \
+            ${pip_args} -d /tmp/aw "auditwheel==${AUDITWHEEL_VERSION}"; \
+        tar -C /tmp -xzf /tmp/aw/auditwheel-*.tar.gz; \
+        cd /tmp/auditwheel-${AUDITWHEEL_VERSION}; \
+        patch -p1 < /patches/0001-support-musllinux-armv6l.patch; \
+        python3 -m pip install --no-cache-dir --break-system-packages \
+            ${pip_args} .; \
+        cd /; rm -rf /tmp/aw /tmp/auditwheel-${AUDITWHEEL_VERSION}; \
+    else \
+        python3 -m pip install --no-cache-dir --break-system-packages \
+            ${pip_args} "auditwheel==${AUDITWHEEL_VERSION}"; \
+    fi; \
+    python3 -m auditwheel --version
+
 COPY src/pack_wheel.py src/compliance.py /usr/local/bin/
 COPY src/licenses /usr/local/share/qdpack/licenses
 
 # openssl-dir 仅编译期需要，指向 superbuild 的依赖 staging 目录（BoringSSL 头文件与静态库）
 RUN set -eux; \
+    arch_args=""; \
+    [ "${TARGETVARIANT}" != "v6" ] || arch_args="--expect-arch armv6l"; \
+    if [ "${TARGETVARIANT}" = "v6" ]; then export QEMU_CPU=arm1176; fi; \
     PYCURL_OPENSSL_DIR=/curl-impersonate/build/deps/install \
     python3 -m pip wheel --no-cache-dir --no-build-isolation --no-deps \
         --wheel-dir /raw /tmp/pycurl; \
@@ -104,6 +127,7 @@ RUN set -eux; \
         --wheel-dir /raw \
         --out-dir /wheels \
         --expect-version "${PYCURL_VERSION}" \
+        ${arch_args} \
         --require-lib 'libcurl*.so.4*' \
         --require-lib 'libstdc++*.so.6*'
 
@@ -135,6 +159,7 @@ RUN set -eux; \
     sha256sum ./*.whl > SHA256SUMS; \
     ls -l; \
     cat SHA256SUMS; \
+    if [ "${TARGETVARIANT}" = "v6" ]; then export QEMU_CPU=arm1176; fi; \
     python3 -m pip install --no-cache-dir --break-system-packages \
         --no-index --find-links /wheels "pycurl==${PYCURL_VERSION}"; \
     python3 -c "import pycurl; assert pycurl.IMPERSONATE == 10999, 'IMPERSONATE patch not applied'"; \
@@ -208,6 +233,7 @@ RUN if [ -n "${APK_MIRROR}" ]; then \
 # 注释必须写在 RUN 之前：Docker 把续行拼成一行，行内 # 会把后面的命令整段注释掉。
 RUN --mount=type=bind,from=wheelsrc,source=wheels,target=/w \
     set -eux; \
+    if [ "${TARGETVARIANT}" = "v6" ]; then export QEMU_CPU=arm1176; fi; \
     apk add --no-cache $(cat /w/system-packages.txt) uv; \
     uv pip install --system --break-system-packages --no-cache --no-compile-bytecode \
         --index-url "${PIP_MIRROR:-https://pypi.org/simple}" \

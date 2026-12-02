@@ -1,0 +1,60 @@
+--- a/src/auditwheel/architecture.py
++++ b/src/auditwheel/architecture.py
+@@ -12,6 +12,7 @@
+ 
+     aarch64 = "aarch64"
+     arm64_v8a = "arm64_v8a"  # Android
++    armv6l = "armv6l"
+     armv7l = "armv7l"
+     i686 = "i686"
+     loongarch64 = "loongarch64"
+
+--- a/src/auditwheel/policy/__init__.py
++++ b/src/auditwheel/policy/__init__.py
+@@ -341,6 +341,7 @@
+             Architecture.aarch64: "libc.musl-aarch64.so.1",
+             Architecture.s390x: "libc.musl-s390x.so.1",
+             Architecture.ppc64le: "libc.musl-ppc64le.so.1",
++            Architecture.armv6l: "libc.musl-armhf.so.1",
+             Architecture.armv7l: "libc.musl-armv7.so.1",
+             Architecture.riscv64: "libc.musl-riscv64.so.1",
+             Architecture.loongarch64: "libc.musl-loongarch64.so.1",
+
+--- a/src/auditwheel/policy/musllinux-policy.json
++++ b/src/auditwheel/policy/musllinux-policy.json
+@@ -20,6 +20,8 @@
+       },
+       "s390x": {
+       },
++      "armv6l": {
++      },
+       "armv7l": {
+       },
+       "riscv64": {
+@@ -42,6 +44,8 @@
+       "ppc64le": {
+       },
+       "s390x": {
++      },
++      "armv6l": {
+       },
+       "armv7l": {
+       },
+
+--- a/src/auditwheel/wheel_abi.py
++++ b/src/auditwheel/wheel_abi.py
+@@ -167,7 +167,13 @@
+                 if architecture is None:
+                     log.info("setting architecture to %s", elf_arch.value)
+                     architecture = elf_arch
+-                elif elf_arch != architecture.baseline:
++                elif elf_arch != architecture.baseline and not (
++                    # armv6l 与 armv7l 共用同一 EM_ARM 和解释器名，工具只能推断出
++                    # armv7l；目标定为 armv6l 时据此判错会把库整个丢掉。这里按值比较，
++                    # 避免为运行期引入 Architecture 的导入（该模块只在 TYPE_CHECKING 下导）。
++                    architecture.baseline.value == "armv6l"
++                    and elf_arch.value == "armv7l"
++                ):
+                     shared_libraries_with_invalid_machine.append(so_name)
+                     log.warning("ignoring: %s with %s architecture", so_name, elf_arch)
+                     continue
