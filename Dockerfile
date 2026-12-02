@@ -112,11 +112,12 @@ RUN set -eux; \
 #      的 soname 是 libc.musl-armhf.so.1）、放行「目标 armv6l 却读到 armv7l ELF 头」的情况
 #      ——后两者源于 armv6 与 armv7 共用同一 EM_ARM 和解释器名，工具无从区分。
 #      从 sdist 装不用 --no-build-isolation：版本由 setuptools_scm 定，apk 里没有它。
-#   2) 让 QEMU 按真实 CPU 模拟（见下面那条 RUN）。bdist_wheel 的标签取自
-#      sysconfig.get_platform()，默认 QEMU 会报 armv7l，产出的就是 musllinux_1_2_armv7l
-#      ——一个会让 Pi Zero 装上用不了的二进制的标签。定成 armv6 后标签由 auditwheel 正常产出，
-#      pack_wheel.py 再用 --expect-arch 复核。编译本身不依赖它：Alpine armhf 的 gcc 默认
-#      就是 -march=armv6，标签与指令集是两件事，两件都要对。
+#   2) 显式声明目标平台。标签不能靠 uname 推：armv6 的 wheel 任务跑在原生 arm64 runner
+#      的内核 compat 模式下（uname 报 aarch64），而 QEMU 构建默认报 armv7l，两者都推不出
+#      armv6l。因此用 _PYTHON_HOST_PLATFORM 让 bdist_wheel 打出 linux_armv6l，用
+#      AUDITWHEEL_ARCH 让补丁版 auditwheel 按 armv6l 定策略。编译本身不依赖这两个变量：
+#      Alpine armhf 的 gcc 默认就是 -march=armv6，标签与指令集是两件事，两件都要对，
+#      后者由 pack_wheel.py 的 --expect-arch 复核。
 #
 # 这一段放在编译之后，是为了让改补丁不失效 nghttp3 / ngtcp2 / curl 的编译缓存。
 COPY patches /patches
@@ -145,7 +146,10 @@ RUN set -eux; \
     if [ -n "${PIP_MIRROR}" ]; then pip_args="-i ${PIP_MIRROR}"; else pip_args=""; fi; \
     arch_args=""; \
     [ "${TARGETVARIANT}" != "v6" ] || arch_args="--expect-arch armv6l"; \
-    if [ "${TARGETVARIANT}" = "v6" ]; then export QEMU_CPU=arm1176; fi; \
+    if [ "${TARGETVARIANT}" = "v6" ]; then \
+        export _PYTHON_HOST_PLATFORM=linux-armv6l; \
+        export AUDITWHEEL_ARCH=armv6l; \
+    fi; \
     PYCURL_SSL_LIBRARY=openssl \
     python3 -m pip wheel --no-cache-dir --no-build-isolation --no-deps \
         ${pip_args} --wheel-dir /raw "pycurl==${PYCURL_VERSION}"; \
@@ -197,7 +201,7 @@ RUN set -eux; \
     sha256sum ./*.whl > SHA256SUMS; \
     ls -l; \
     cat SHA256SUMS; \
-    if [ "${TARGETVARIANT}" = "v6" ]; then export QEMU_CPU=arm1176; fi; \
+    if [ "${TARGETVARIANT}" = "v6" ]; then export _PYTHON_HOST_PLATFORM=linux-armv6l; fi; \
     python3 -m pip install --no-cache-dir --break-system-packages \
         --no-index --find-links /wheels "pycurl==${PYCURL_VERSION}"; \
     python3 -c "import pycurl; assert pycurl.version_info()[4] & pycurl.CURL_VERSION_HTTP3"
