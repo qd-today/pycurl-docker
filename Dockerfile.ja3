@@ -16,6 +16,83 @@
 # （ECH / ZSTD / PQC / HTTP/3），QUIC 后端为 ngtcp2 + BoringSSL，依赖按上游 pinned 版本静态编译。
 ARG ALPINE_VERSION=3.24
 ARG BASE_IMAGE=alpine:${ALPINE_VERSION}
+# 与主线同源：cryptography 供 QD 的 MySQL caching_sha2_password 使用
+ARG CRYPTOGRAPHY_VERSION=50.0.2
+
+########################################################################
+# cryptography：Rust 源码编译（与 Dockerfile 的 crypto-build 保持一致）
+#
+# 不从 Alpine 的 py3-cryptography apk 重打包：那个包的 .so 动态链接系统 OpenSSL，
+# wheel 不再自包含；且 apk 的 WHEEL 标签是 linux_*（armv7/armhf 还误写成 armv8l）。
+# build isolation 是必需的：cryptography 50 要求 maturin>=1.14.1，而 Alpine 3.24
+# 的 py3-maturin 只有 1.11.5。
+########################################################################
+FROM ${BASE_IMAGE} AS crypto-build
+
+ARG APK_MIRROR=""
+ARG PIP_MIRROR=""
+ARG CRYPTOGRAPHY_VERSION
+ARG AUDITWHEEL_VERSION=6.8.2
+ARG TARGETVARIANT
+
+RUN if [ -n "${APK_MIRROR}" ]; then \
+        sed -i "s|https://dl-cdn.alpinelinux.org|${APK_MIRROR%/}|g" /etc/apk/repositories; \
+    fi \
+ && cat /etc/apk/repositories
+
+RUN apk add --no-cache \
+        build-base python3 python3-dev py3-pip \
+        openssl-dev libffi-dev pkgconf \
+        rust cargo patchelf
+
+COPY patches /patches
+COPY src/pack_wheel.py src/compliance.py /usr/local/bin/
+COPY src/licenses /usr/local/share/qdpack/licenses
+
+RUN set -eux; \
+    if [ -n "${PIP_MIRROR}" ]; then pip_args="-i ${PIP_MIRROR}"; else pip_args=""; fi; \
+    if [ "${TARGETVARIANT}" = "v6" ]; then \
+        python3 -m pip download --no-cache-dir --no-deps --no-binary=:all: \
+            ${pip_args} -d /tmp/aw "auditwheel==${AUDITWHEEL_VERSION}"; \
+        tar -C /tmp -xzf /tmp/aw/auditwheel-*.tar.gz; \
+        cd /tmp/auditwheel-${AUDITWHEEL_VERSION}; \
+        patch -p1 < /patches/0001-support-musllinux-armv6l.patch; \
+        python3 -m pip install --no-cache-dir --break-system-packages ${pip_args} .; \
+        cd /; rm -rf /tmp/aw /tmp/auditwheel-${AUDITWHEEL_VERSION}; \
+    else \
+        python3 -m pip install --no-cache-dir --break-system-packages \
+            ${pip_args} "auditwheel==${AUDITWHEEL_VERSION}"; \
+    fi; \
+    python3 -m auditwheel --version
+
+# armv6 的平台标签不能从 uname 推：QEMU 默认 CPU 报 armv7l，CI 上则可能跑在 arm64
+# runner 的内核兼容模式里报 aarch64，两者都推不出 armv6l。因此这里显式声明 bdist_wheel
+# 的标签来源（_PYTHON_HOST_PLATFORM）与 auditwheel 的策略来源（AUDITWHEEL_ARCH），
+# 前者还必须写在 pip wheel 之前才生效——maturin 在构建时就定下标签。Cargo 侧同样显式
+# 指定目标，让 rustc 按 armv6 生成代码；QEMU_CPU 则管住构建期新起的进程（build script、
+# 探测程序），使它们看到的是真实 CPU 而不是 QEMU 的默认模型。
+RUN set -eux; \
+    if [ -n "${PIP_MIRROR}" ]; then \
+        pip_args="-i ${PIP_MIRROR}"; \
+        export PIP_INDEX_URL="${PIP_MIRROR}"; \
+    else pip_args=""; fi; \
+    arch_args=""; \
+    [ "${TARGETVARIANT}" != "v6" ] || arch_args="--expect-arch armv6l"; \
+    if [ "${TARGETVARIANT}" = "v6" ]; then \
+        export QEMU_CPU=arm1176; \
+        export _PYTHON_HOST_PLATFORM=linux-armv6l; \
+        export AUDITWHEEL_ARCH=armv6l; \
+        export CARGO_BUILD_TARGET=armv6-alpine-linux-musleabihf; \
+    fi; \
+    python3 -m pip wheel --no-cache-dir --no-binary cryptography --no-deps \
+        ${pip_args} --wheel-dir /raw "cryptography==${CRYPTOGRAPHY_VERSION}"; \
+    python3 /usr/local/bin/pack_wheel.py \
+        --wheel-dir /raw \
+        --out-dir /wheels \
+        --expect-version "${CRYPTOGRAPHY_VERSION}" \
+        ${arch_args} \
+        --require-lib 'libssl*.so.3*' \
+        --require-lib 'libcrypto*.so.3*'
 
 ########################################################################
 # 构建
@@ -30,6 +107,7 @@ ARG TARGETVARIANT
 ARG PYCURL_VERSION=7.49.0
 ARG CURL_IMPERSONATE_TAG=v2.3.2
 ARG AUDITWHEEL_VERSION=6.8.2
+ARG CRYPTOGRAPHY_VERSION
 
 LABEL maintainer="a76yyyy <q981331502@163.com>"
 LABEL org.opencontainers.image.source=https://github.com/qd-today/pycurl-docker
@@ -137,6 +215,9 @@ RUN set -eux; \
         --require-lib 'libcurl*.so.4*' \
         --require-lib 'libstdc++*.so.6*'
 
+# 与主线一致：cryptography 的 wheel 并进同一个 wheelhouse
+COPY --from=crypto-build /wheels/ /wheels/
+
 COPY system-packages.txt /wheels/system-packages.txt
 
 # 把 curl 命令行收进 /opt/curl-cli：二进制 + 它实际链接的库。
@@ -158,18 +239,22 @@ RUN set -eux; \
 RUN set -eux; \
     mkdir -p /wheels; \
     curl_ver="$(/usr/bin/curl-impersonate --version | awk 'NR==1{print $2}')"; \
-    printf 'curl=%s\n' "$curl_ver" > /wheels/component-versions; \
+    printf 'curl=%s\ncryptography=%s\n' "$curl_ver" "${CRYPTOGRAPHY_VERSION}" > /wheels/component-versions; \
     cat /wheels/component-versions; \
     python3 /usr/local/bin/pack_wheel.py --emit-index --compliance --out-dir /wheels; \
     cd /wheels; \
     sha256sum ./*.whl > SHA256SUMS; \
     ls -l; \
     cat SHA256SUMS; \
+    apk add --no-cache py3-cffi; \
     if [ "${TARGETVARIANT}" = "v6" ]; then export _PYTHON_HOST_PLATFORM=linux-armv6l; fi; \
     python3 -m pip install --no-cache-dir --break-system-packages \
         --no-index --find-links /wheels "pycurl==${PYCURL_VERSION}"; \
+    python3 -m pip install --no-cache-dir --break-system-packages \
+        --no-index --find-links /wheels --no-deps "cryptography==${CRYPTOGRAPHY_VERSION}"; \
     python3 -c "import pycurl; assert pycurl.IMPERSONATE == 10999, 'IMPERSONATE patch not applied'"; \
-    python3 -c "import pycurl; assert pycurl.version_info()[4] & pycurl.CURL_VERSION_HTTP3"
+    python3 -c "import pycurl; assert pycurl.version_info()[4] & pycurl.CURL_VERSION_HTTP3"; \
+    python3 -c "from cryptography.hazmat.primitives.asymmetric import rsa, padding; from cryptography.hazmat.primitives import hashes; k=rsa.generate_private_key(public_exponent=65537, key_size=2048); m=b'qd'; c=k.public_key().encrypt(m, padding.OAEP(mgf=padding.MGF1(hashes.SHA1()), algorithm=hashes.SHA1(), label=None)); assert k.decrypt(c, padding.OAEP(mgf=padding.MGF1(hashes.SHA1()), algorithm=hashes.SHA1(), label=None)) == m"
 
 ########################################################################
 # wheelhouse 出口

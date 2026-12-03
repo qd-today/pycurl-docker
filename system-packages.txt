@@ -1,3 +1,5 @@
 python3
 ca-certificates
 tzdata
+# cffi 的 _cffi_backend 动态链接它；cryptography 本身已由 auditwheel 收进 .libs/
+libffi

@@ -39,6 +39,10 @@ on:
         description: '指定 pycurl 版本（留空 = Dockerfile 里的默认值）'
         type: string
         default: ''
+      cryptography_version:
+        description: '指定 cryptography 版本（源码编译，留空 = Dockerfile 里的默认值）'
+        type: string
+        default: ''
       curl_version:
         description: '指定 curl 版本（留空 = Dockerfile 里的默认值）'
         type: string
@@ -73,6 +77,7 @@ jobs:
       native_riscv: ${{ github.event.inputs.native_riscv == 'true' }}
       cache_bust: ${{ github.event.inputs.cache_bust || '' }}
       pycurl_version: ${{ github.event.inputs.pycurl_version || '' }}
+      cryptography_version: ${{ github.event.inputs.cryptography_version || '' }}
       curl_version: ${{ github.event.inputs.curl_version || '' }}
       ngtcp2_version: ${{ github.event.inputs.ngtcp2_version || '' }}
       nghttp3_version: ${{ github.event.inputs.nghttp3_version || '' }}

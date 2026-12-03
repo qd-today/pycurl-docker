@@ -3,7 +3,8 @@
 
 
 pycurl 的 musllinux wheel 分发，另附装好的可运行镜像。两条线：`latest` 用自编 curl + OpenSSL，
-`ja3-latest` 用 curl-impersonate + BoringSSL，提供浏览器 TLS 指纹。
+`ja3-latest` 用 curl-impersonate + BoringSSL，提供浏览器 TLS 指纹。wheelhouse 同时分发
+`cryptography`（Rust 源码编译），供 MySQL 的 caching_sha2_password 认证使用。
 
 - Docker Hub：<https://hub.docker.com/r/a76yyyy/pycurl>
 - 源码：[qd-today/pycurl-docker](https://github.com/qd-today/pycurl-docker)
@@ -60,8 +61,9 @@ RUN --mount=type=bind,from=a76yyyy/pycurl:wheelhouse,source=/wheels,target=/w1 \
 | TLS 库 | OpenSSL 3.5.9（Alpine 包，随 wheel 打进镜像） | BoringSSL（随 curl-impersonate 静态链接） |
 | HTTP/3 后端 | ngtcp2 1.25.0 + nghttp3 1.18.0（自编） | ngtcp2 + BoringSSL |
 | pycurl | 7.49.0 | 7.49.0 + `patches/pycurl-impersonate.patch`（`pycurl.IMPERSONATE`） |
-| 系统包 | `python3`、`ca-certificates`、`tzdata` | 同左 |
-| C 依赖位置 | `site-packages/pycurl.libs/` | 同左 |
+| cryptography | 50.0.2（Rust 源码编译，自带 OpenSSL） | 同左 |
+| 系统包 | `python3`、`ca-certificates`、`tzdata`、`libffi` | 同左 |
+| C 依赖位置 | `site-packages/{pycurl,cryptography}.libs/` | 同左 |
 
 两条线的 `import pycurl` 都只依赖解释器与 wheel 自带的库；`pycurl.libs/` 里是
 `libcurl`、`libssl`/`libcrypto`（或 `libcurl-impersonate`、`libstdc++`）、`ngtcp2`、`nghttp3`、
@@ -131,6 +133,7 @@ docker buildx build --platform linux/arm64 --target wheel-from-artifacts \
 | `ALPINE_VERSION` | `3.24` | 决定 Python 版本与 wheel 的 `cpXX` tag |
 | `BASE_IMAGE` | `alpine:${ALPINE_VERSION}` | loong64 传 `ghcr.io/loong64/alpine:3.24` |
 | `PYCURL_VERSION` | `7.49.0` | 与 wheel 名、`SHA256SUMS` 一致 |
+| `CRYPTOGRAPHY_VERSION` | `50.0.2` | 两条线共用；Rust 源码编译，随 wheelhouse 分发 |
 | `CURL_VERSION` | `8.23.0` | 仅 `Dockerfile` |
 | `NGTCP2_VERSION` / `NGHTTP3_VERSION` | `1.25.0` / `1.18.0` | 仅 `Dockerfile` |
 | `CURL_IMPERSONATE_TAG` | `v2.3.2` | 仅 `Dockerfile.ja3`；上游正式 release tag，构建日志会打出解析出的 commit |
@@ -147,6 +150,7 @@ docker buildx build --platform linux/arm64 --target wheel-from-artifacts \
 ```
 /wheels/
   pycurl-<ver>-cpXXX-cpXXX-musllinux_1_2_<arch>.whl
+  cryptography-<ver>-cpXXX-abi3-musllinux_1_2_<arch>.whl
   SHA256SUMS
   system-packages.txt
   simple/
