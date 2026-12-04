@@ -65,7 +65,7 @@ jobs:
     secrets: inherit
     with:
       line: ja3
-      dockerfile: Dockerfile.ja3
+      dockerfile: dockerfiles/pycurl/Dockerfile.ja3
       latest_tags: ja3-latest ja3-lite-latest
       version_prefix: 'ja3-'
       lite_version_prefix: 'ja3-lite-'

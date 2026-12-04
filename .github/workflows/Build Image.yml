@@ -69,7 +69,7 @@ jobs:
     with:
       # tag 推送时 github.event.inputs 全是 null，各输入退回 workflow_call 里的默认值
       line: main
-      dockerfile: Dockerfile
+      dockerfile: dockerfiles/pycurl/Dockerfile
       latest_tags: latest lite-latest
       version_prefix: ''
       lite_version_prefix: 'lite-'

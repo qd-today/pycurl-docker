@@ -83,6 +83,8 @@ wheel_matrix = [
         "runner": wheel_runner(p),
         "base_image": base_of(p),
         "file": os.environ["DOCKERFILE"],
+        "crypto_file": os.environ.get("CRYPTO_DOCKERFILE")
+        or "dockerfiles/cryptography/Dockerfile",
     }
     for p in plats
 ]

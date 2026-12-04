@@ -1,0 +1,171 @@
+# syntax=docker/dockerfile:1.7
+#
+# cryptography：musllinux wheel 的独立构建线
+#
+# 为什么单独一个 Dockerfile、单独一个 CI job：
+#   1) 它与 pycurl 没有共享产物，唯一的关系是「最后都放进同一个 wheelhouse」。写在
+#      同一个 Dockerfile 里时，BuildKit 会把两条根 stage 并行执行，在 4 核 runner 上
+#      互相抢 CPU——arm/v6 那次 crypto 阶段两小时没有推进，背景就是它与 curl /
+#      ngtcp2 / pycurl 的编译并发。
+#   2) 产物与线路无关：主线与 ja3 线用的是同一份 wheel，拆出来只编一次。
+#   3) 能独立设超时与缓存 scope：s390x 上单是编译 maturin 就要 98 分钟，pycurl 侧
+#      几分钟就好，绑在一个 job 里只能迁就最慢的那个。
+#
+# 出口只有一个：
+#   artifacts —— /wheels/*.whl，由上层用 --build-context 传入 pycurl 的构建。
+#                这里不生成索引、SHA256SUMS、NOTICE：合并后由 wheelhouse 统一算。
+#
+# 不复用 Alpine 的 py3-cryptography apk：它的 .so 动态链接系统 OpenSSL，wheel 不再
+# 自包含；而且包内 WHEEL 标签是 linux_*（armv7/armhf 还误写成 armv8l），要额外改写
+# 元数据才能用。这里与 pycurl 走同一条 auditwheel 收依赖的路径。
+ARG ALPINE_VERSION=3.24
+# loong64 没有官方 alpine 镜像，构建时传 --build-arg BASE_IMAGE=ghcr.io/loong64/alpine:3.24
+ARG BASE_IMAGE=alpine:${ALPINE_VERSION}
+# 版本与 pycurl 的 Dockerfile 必须一致：check_versions.py 会比对所有 Dockerfile 里
+# 同名 ARG 的默认值
+ARG CRYPTOGRAPHY_VERSION=50.0.2
+ARG MATURIN_VERSION=1.14.1
+
+########################################################################
+# maturin：cryptography 的构建后端，先独立成 stage
+#
+# cryptography 50 要求 maturin>=1.14.1，而 Alpine 3.24 的 py3-maturin 只有 1.11.5，
+# 所以必须从 PyPI 取。多数架构有 musllinux wheel，几秒装完；s390x / loong64 没有，
+# 只能从 sdist 现编（s390x 实测 98 分钟）。
+#
+# 单独成 stage 的意义就在这里：这段慢可以独占缓存层与 job 超时，不会连累
+# cryptography 本体，也不必每次重建。先试 wheel 再退源码，是为了让有 wheel 的架构
+# 不必白编一遍 maturin。
+########################################################################
+FROM ${BASE_IMAGE} AS maturin-build
+
+ARG APK_MIRROR=""
+ARG PIP_MIRROR=""
+ARG MATURIN_VERSION=1.14.1
+
+RUN if [ -n "${APK_MIRROR}" ]; then \
+        sed -i "s|https://dl-cdn.alpinelinux.org|${APK_MIRROR%/}|g" /etc/apk/repositories; \
+    fi \
+ && cat /etc/apk/repositories
+
+# build-base / rust / cargo 只在退回源码时才用得上，统一装上：apk 装 rust 约 5 秒，
+# 比按条件分支再装一次更简单
+RUN apk add --no-cache \
+        build-base python3 py3-pip rust cargo
+
+RUN set -eux; \
+    if [ -n "${PIP_MIRROR}" ]; then export PIP_INDEX_URL="${PIP_MIRROR}"; fi; \
+    mkdir -p /maturin; \
+    python3 -m pip download --no-cache-dir --no-deps --only-binary=:all: \
+        --dest /maturin "maturin==${MATURIN_VERSION}" \
+    || python3 -m pip wheel --no-cache-dir --no-deps --no-binary maturin \
+        --wheel-dir /maturin "maturin==${MATURIN_VERSION}"; \
+    ls -l /maturin
+
+########################################################################
+# cryptography 本体
+#
+# --no-build-isolation 是这里的关键：maturin 已由上一个 stage 备好，pip 不必再去
+# PyPI 解析构建依赖（在 s390x / loong64 上就是这一步最慢）。代价是构建期依赖要自己
+# 备齐：maturin 负责 Rust 侧，py3-cffi 提供 _cffi_backend（cryptography 构建与运行
+# 都要它），py3-setuptools 是 cryptography-cffi 的 build script 主动调用的——它用
+# setuptools 算 Python 的 include 路径，缺了会在 cargo 阶段直接 fail（不是 pip 报错，
+# 报错藏在 cargo build script 的 stderr 里），openssl-dev / pkgconf 供 Rust 侧探测
+# OpenSSL。
+########################################################################
+FROM ${BASE_IMAGE} AS crypto-build
+
+ARG APK_MIRROR=""
+ARG PIP_MIRROR=""
+ARG CRYPTOGRAPHY_VERSION=50.0.2
+ARG MATURIN_VERSION=1.14.1
+ARG AUDITWHEEL_VERSION=6.8.2
+ARG TARGETVARIANT
+
+RUN if [ -n "${APK_MIRROR}" ]; then \
+        sed -i "s|https://dl-cdn.alpinelinux.org|${APK_MIRROR%/}|g" /etc/apk/repositories; \
+    fi \
+ && cat /etc/apk/repositories
+
+RUN apk add --no-cache \
+        build-base python3 python3-dev py3-pip py3-cffi py3-setuptools \
+        openssl-dev libffi-dev pkgconf \
+        rust cargo patchelf
+
+COPY patches /patches
+COPY src/pack_wheel.py src/compliance.py /usr/local/bin/
+COPY src/licenses /usr/local/share/qdpack/licenses
+COPY --from=maturin-build /maturin /maturin
+
+# 与 pycurl 的 Dockerfile 同一条 armv6 补丁逻辑：官方 auditwheel 6.8.2 的
+# Architecture 枚举里没有 armv6l，repair 在 armhf 上直接抛 ValueError。
+RUN set -eux; \
+    if [ -n "${PIP_MIRROR}" ]; then pip_args="-i ${PIP_MIRROR}"; else pip_args=""; fi; \
+    if [ "${TARGETVARIANT}" = "v6" ]; then \
+        python3 -m pip download --no-cache-dir --no-deps --no-binary=:all: \
+            ${pip_args} -d /tmp/aw "auditwheel==${AUDITWHEEL_VERSION}"; \
+        tar -C /tmp -xzf /tmp/aw/auditwheel-*.tar.gz; \
+        cd /tmp/auditwheel-${AUDITWHEEL_VERSION}; \
+        patch -p1 < /patches/0001-support-musllinux-armv6l.patch; \
+        python3 -m pip install --no-cache-dir --break-system-packages ${pip_args} .; \
+        cd /; rm -rf /tmp/aw /tmp/auditwheel-${AUDITWHEEL_VERSION}; \
+    else \
+        python3 -m pip install --no-cache-dir --break-system-packages \
+            ${pip_args} "auditwheel==${AUDITWHEEL_VERSION}"; \
+    fi; \
+    python3 -m auditwheel --version
+
+# armv6 的平台标签不能从 uname 推：QEMU 默认 CPU 报 armv7l，CI 上则可能跑在 arm64
+# runner 的内核兼容模式里报 aarch64，两者都推不出 armv6l。因此显式声明 bdist_wheel 的
+# 标签来源（_PYTHON_HOST_PLATFORM）与 auditwheel 的策略来源（AUDITWHEEL_ARCH），前者
+# 必须写在 pip wheel 之前才生效——maturin 在构建时就定下标签。Cargo 侧同样显式指定
+# 目标，让 rustc 按 armv6 生成代码；QEMU_CPU 管住构建期新起的进程（build script、
+# 探测程序），使它们看到的是真实 CPU 而不是 QEMU 的默认模型。
+RUN set -eux; \
+    if [ -n "${PIP_MIRROR}" ]; then \
+        pip_args="-i ${PIP_MIRROR}"; \
+        export PIP_INDEX_URL="${PIP_MIRROR}"; \
+    else pip_args=""; fi; \
+    arch_args=""; \
+    [ "${TARGETVARIANT}" != "v6" ] || arch_args="--expect-arch armv6l"; \
+    if [ "${TARGETVARIANT}" = "v6" ]; then \
+        export QEMU_CPU=arm1176; \
+        export _PYTHON_HOST_PLATFORM=linux-armv6l; \
+        export AUDITWHEEL_ARCH=armv6l; \
+        export CARGO_BUILD_TARGET=armv6-alpine-linux-musleabihf; \
+    fi; \
+    python3 -m pip install --no-cache-dir --break-system-packages --no-index \
+        --find-links /maturin "maturin==${MATURIN_VERSION}"; \
+    maturin --version; \
+    python3 -m pip wheel --no-cache-dir --no-build-isolation --no-deps \
+        --no-binary cryptography ${pip_args} --wheel-dir /raw \
+        "cryptography==${CRYPTOGRAPHY_VERSION}"; \
+    python3 /usr/local/bin/pack_wheel.py \
+        --wheel-dir /raw \
+        --out-dir /wheels \
+        --expect-version "${CRYPTOGRAPHY_VERSION}" \
+        ${arch_args} \
+        --require-lib 'libssl*.so.3*' \
+        --require-lib 'libcrypto*.so.3*'
+
+# 自检装的就是刚产出的那一个 wheel：--no-index 是有意的——不给索引参与的机会，
+# 确保验证的就是这个产物本身。cryptography 的打开方式不止 import 一种，这里跑一次
+# RSA 往返：PyMySQL 的 caching_sha2_password 走的正是 sha2_rsa_encrypt 那条路径，
+# 只 import 不足以证明 apk 之外的原生库联接正常。
+RUN set -eux; \
+    if [ "${TARGETVARIANT}" = "v6" ]; then export _PYTHON_HOST_PLATFORM=linux-armv6l; fi; \
+    python3 -m pip install --no-cache-dir --break-system-packages \
+        --no-index --find-links /wheels --no-deps "cryptography==${CRYPTOGRAPHY_VERSION}"; \
+    python3 -c "from cryptography.hazmat.primitives.asymmetric import rsa, padding; from cryptography.hazmat.primitives import hashes; k=rsa.generate_private_key(public_exponent=65537, key_size=2048); m=b'qd'; c=k.public_key().encrypt(m, padding.OAEP(mgf=padding.MGF1(hashes.SHA1()), algorithm=hashes.SHA1(), label=None)); assert k.decrypt(c, padding.OAEP(mgf=padding.MGF1(hashes.SHA1()), algorithm=hashes.SHA1(), label=None)) == m; print('RSA-OAEP OK')"
+
+########################################################################
+# 产物出口
+#
+#   docker buildx build --target artifacts --output type=local,dest=dist-crypto .
+#
+# 不带索引与校验和：这一步只负责「编译出正确的 wheel」，合并、索引、许可证都在
+# wheelhouse 那边一次算清，避免两份索引互相覆盖。
+########################################################################
+FROM scratch AS artifacts
+
+COPY --from=crypto-build /wheels/ /wheels/

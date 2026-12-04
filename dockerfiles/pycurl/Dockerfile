@@ -10,97 +10,26 @@
 #
 # 镜像里不带 ddddocr / onnxruntime：OCR 由上层从各自的 wheelhouse 装。因此这条线同时供给
 # latest 与 lite-latest 两个 tag（同一个 manifest）。
+#
+# cryptography 的 wheel 不在这里编译：见 dockerfiles/cryptography/Dockerfile，它由独立
+# 的 CI job 产出，经 --build-context cryptowheels 合并进本文件的 /wheels。
 ARG ALPINE_VERSION=3.24
 # loong64 没有官方 alpine 镜像，构建时传 --build-arg BASE_IMAGE=ghcr.io/loong64/alpine:3.24
 ARG BASE_IMAGE=alpine:${ALPINE_VERSION}
-# cryptography 与 pycurl 一起放进 wheelhouse：QD 的 MySQL 连接在 caching_sha2_password
-# 下需要它。版本独立于 curl / pycurl，可由 CI 覆盖。
+# 这里只用于：/wheels/component-versions 记录版本、自检时按版本装 wheel。真正的编译在
+# dockerfiles/cryptography/Dockerfile，两处默认值必须一致（check_versions.py 会比对）。
 ARG CRYPTOGRAPHY_VERSION=50.0.2
 
 ########################################################################
-# cryptography：Rust 源码编译，供 MySQL caching_sha2_password 使用
+# cryptography wheel 的载体（占位 stage）
 #
-# 不从 Alpine 的 py3-cryptography apk 重打包：那个包的 .so 动态链接系统 OpenSSL，
-# wheel 不再自包含；而且 apk 里的 WHEEL 标签是 linux_*（armv7/armhf 还误写成
-# armv8l），要额外改写元数据。这里与 pycurl 走同一条 auditwheel 收依赖的路径，
-# 产物自带 libssl/libcrypto，换基座或升 Alpine 大版本不受影响。
-#
-# build isolation 是必需的：cryptography 50 要求 maturin>=1.14.1，Alpine 3.24 的
-# py3-maturin 只有 1.11.5。少数没有 maturin 轮子的架构（armv6 / s390x / loong64）
-# 由 pip 从 sdist 现编 maturin，需要 cargo（已装）。
-#
-# 单独成 stage 是为了让本地能只测这一段，也让改 cryptography 版本不失效 curl /
-# pycurl 的编译缓存。
+# 真正的 wheel 由 dockerfiles/cryptography 在独立 job 里编好，构建时用
+#   --build-context cryptowheels=<dir>
+# 覆盖这个 stage。占位并非装饰：没有它，BuildKit 会把 cryptowheels 当作镜像名去
+# registry 拉（docker.io/library/cryptowheels），报 "pull access denied"，与真实原因
+# 无关；有它时缺上下文会在 COPY 处报 "/wheels: not found"，一眼能定位。
 ########################################################################
-FROM ${BASE_IMAGE} AS crypto-build
-
-ARG APK_MIRROR=""
-ARG PIP_MIRROR=""
-ARG CRYPTOGRAPHY_VERSION=50.0.2
-ARG AUDITWHEEL_VERSION=6.8.2
-ARG TARGETVARIANT
-
-RUN if [ -n "${APK_MIRROR}" ]; then \
-        sed -i "s|https://dl-cdn.alpinelinux.org|${APK_MIRROR%/}|g" /etc/apk/repositories; \
-    fi \
- && cat /etc/apk/repositories
-
-# rust 包只带 rustc，cargo 是独立包；cryptography 的 Rust 构建与 maturin 自举都要它
-RUN apk add --no-cache \
-        build-base python3 python3-dev py3-pip \
-        openssl-dev libffi-dev pkgconf \
-        rust cargo patchelf
-
-COPY patches /patches
-COPY src/pack_wheel.py src/compliance.py /usr/local/bin/
-COPY src/licenses /usr/local/share/qdpack/licenses
-
-# 与 build 阶段同一条 armv6 补丁逻辑：官方 auditwheel 6.8.2 的 Architecture 枚举
-# 里没有 armv6l，repair 在 armhf 上直接抛 ValueError。
-RUN set -eux; \
-    if [ -n "${PIP_MIRROR}" ]; then pip_args="-i ${PIP_MIRROR}"; else pip_args=""; fi; \
-    if [ "${TARGETVARIANT}" = "v6" ]; then \
-        python3 -m pip download --no-cache-dir --no-deps --no-binary=:all: \
-            ${pip_args} -d /tmp/aw "auditwheel==${AUDITWHEEL_VERSION}"; \
-        tar -C /tmp -xzf /tmp/aw/auditwheel-*.tar.gz; \
-        cd /tmp/auditwheel-${AUDITWHEEL_VERSION}; \
-        patch -p1 < /patches/0001-support-musllinux-armv6l.patch; \
-        python3 -m pip install --no-cache-dir --break-system-packages ${pip_args} .; \
-        cd /; rm -rf /tmp/aw /tmp/auditwheel-${AUDITWHEEL_VERSION}; \
-    else \
-        python3 -m pip install --no-cache-dir --break-system-packages \
-            ${pip_args} "auditwheel==${AUDITWHEEL_VERSION}"; \
-    fi; \
-    python3 -m auditwheel --version
-
-# armv6 的平台标签不能从 uname 推：QEMU 默认 CPU 报 armv7l，CI 上则可能跑在 arm64
-# runner 的内核兼容模式里报 aarch64，两者都推不出 armv6l。因此这里显式声明 bdist_wheel
-# 的标签来源（_PYTHON_HOST_PLATFORM）与 auditwheel 的策略来源（AUDITWHEEL_ARCH），
-# 前者还必须写在 pip wheel 之前才生效——maturin 在构建时就定下标签。Cargo 侧同样显式
-# 指定目标，让 rustc 按 armv6 生成代码；QEMU_CPU 则管住构建期新起的进程（build script、
-# 探测程序），使它们看到的是真实 CPU 而不是 QEMU 的默认模型。
-RUN set -eux; \
-    if [ -n "${PIP_MIRROR}" ]; then \
-        pip_args="-i ${PIP_MIRROR}"; \
-        export PIP_INDEX_URL="${PIP_MIRROR}"; \
-    else pip_args=""; fi; \
-    arch_args=""; \
-    [ "${TARGETVARIANT}" != "v6" ] || arch_args="--expect-arch armv6l"; \
-    if [ "${TARGETVARIANT}" = "v6" ]; then \
-        export QEMU_CPU=arm1176; \
-        export _PYTHON_HOST_PLATFORM=linux-armv6l; \
-        export AUDITWHEEL_ARCH=armv6l; \
-        export CARGO_BUILD_TARGET=armv6-alpine-linux-musleabihf; \
-    fi; \
-    python3 -m pip wheel --no-cache-dir --no-binary cryptography --no-deps \
-        ${pip_args} --wheel-dir /raw "cryptography==${CRYPTOGRAPHY_VERSION}"; \
-    python3 /usr/local/bin/pack_wheel.py \
-        --wheel-dir /raw \
-        --out-dir /wheels \
-        --expect-version "${CRYPTOGRAPHY_VERSION}" \
-        ${arch_args} \
-        --require-lib 'libssl*.so.3*' \
-        --require-lib 'libcrypto*.so.3*'
+FROM scratch AS cryptowheels
 
 ########################################################################
 # 构建：编译传输栈 + pycurl
@@ -254,9 +183,14 @@ RUN set -eux; \
         --require-lib 'libngtcp2*.so.*' \
         --require-lib 'libnghttp3*.so.*'
 
-# cryptography 在独立 stage 编译；把它的 wheel 并进同一个 wheelhouse，
-# 这样索引、SHA256SUMS、NOTICE 都由下面同一次 --emit-index --compliance 生成。
-COPY --from=crypto-build /wheels/ /wheels/
+# cryptography 由独立的 Dockerfile（dockerfiles/cryptography）在单独的 job 里编译，
+# 通过命名构建上下文传进来：
+#   --build-context cryptowheels=dist-crypto
+# 不在这里编，是为了不与 curl / ngtcp2 / pycurl 抢 CPU，也让主线与 ja3 线共用同一份
+# 产物。缺这个上下文时 COPY 会直接失败（有意的 fail-closed），不会静默产出一个没有
+# cryptography 的 wheelhouse。索引、SHA256SUMS、NOTICE 仍由下面同一次
+# --emit-index --compliance 统一生成。
+COPY --from=cryptowheels /wheels/ /wheels/
 
 # apk 清单随 wheelhouse 发布，上层照单安装即可，不必各自维护
 COPY system-packages.txt /wheels/system-packages.txt

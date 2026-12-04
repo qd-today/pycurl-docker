@@ -25,9 +25,13 @@ on:
         type: string
         required: true
       dockerfile:
-        description: '该线的 Dockerfile'
+        description: '该线 pycurl 侧的 Dockerfile（dockerfiles/pycurl/Dockerfile*）'
         type: string
         required: true
+      crypto_dockerfile:
+        description: 'cryptography 侧的 Dockerfile；两条线共用同一份，产物与线路无关'
+        type: string
+        default: 'dockerfiles/cryptography/Dockerfile'
       latest_tags:
         description: '滚动 tag，空格分隔；多个别名指向同一个 manifest'
         type: string
@@ -148,6 +152,7 @@ jobs:
         id: changes
         env:
           DOCKERFILE: ${{ inputs.dockerfile }}
+          CRYPTO_DOCKERFILE: ${{ inputs.crypto_dockerfile }}
           WORKFLOW_NAME: ${{ github.workflow }}
         run: |
           set -euo pipefail
@@ -180,7 +185,7 @@ jobs:
                 relevant=1 ;;
               ".github/workflows/${WORKFLOW_NAME}.yml")
                 relevant=1 ;;
-              "$DOCKERFILE")
+              "$DOCKERFILE"|"$CRYPTO_DOCKERFILE"|dockerfiles/*)
                 relevant=1 ;;
             esac
           done <<EOF
@@ -206,6 +211,7 @@ jobs:
           NATIVE_RISCV: ${{ inputs.native_riscv && 'true' || 'false' }}
           LINE: ${{ inputs.line }}
           DOCKERFILE: ${{ inputs.dockerfile }}
+          CRYPTO_DOCKERFILE: ${{ inputs.crypto_dockerfile }}
           ALPINE: ${{ inputs.alpine_version }}
         run: |
           # 矩阵逻辑在 .github/workflows/scripts/plan.py，这里只负责落到 $GITHUB_OUTPUT
@@ -238,7 +244,9 @@ jobs:
     name: Wheel ${{ matrix.platform }}
     if: ${{ needs.plan.outputs.skip != 'true' }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+    # 这个 job 顺序跑两段：cryptography 与 pycurl。s390x 上单是编译 maturin 就要
+    # ~98 分钟，整段 crypto 117 分钟，原来的 120 分钟上限会在收尾前把 job 掐掉。
+    timeout-minutes: 300
     permissions:
       contents: read
     strategy:
@@ -286,12 +294,41 @@ jobs:
             [ -z "$CR" ] || echo "CRYPTOGRAPHY_VERSION=$CR"
             [ -z "$BASE_IMAGE" ] || echo "BASE_IMAGE=$BASE_IMAGE"
             echo "__BUILD_ARGS__"
+            # 只给 cryptography 的 Dockerfile：它不认 PYCURL_VERSION / CURL_VERSION 等，
+            # 传过去 buildx 会刷 "not consumed" 的告警，日志里全是噪音
+            echo "crypto_args<<__CRYPTO_ARGS__"
+            [ -z "$A" ] || echo "ALPINE_VERSION=$A"
+            [ -z "$CR" ] || echo "CRYPTOGRAPHY_VERSION=$CR"
+            [ -z "$BASE_IMAGE" ] || echo "BASE_IMAGE=$BASE_IMAGE"
+            echo "__CRYPTO_ARGS__"
           } >> "$GITHUB_OUTPUT"
           echo "构建参数：PYCURL_VERSION=${V:-<默认>} CRYPTOGRAPHY_VERSION=${CR:-<默认>} CURL_VERSION=${CV:-<默认>} NGTCP2_VERSION=${N2:-<默认>} NGHTTP3_VERSION=${N3:-<默认>} ALPINE_VERSION=${A:-<默认>} BASE_IMAGE=${BASE_IMAGE:-<默认>}"
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+      - name: Build cryptography wheel
+        # 单独一次 buildx 调用，与下面的 pycurl 构建顺序执行，而不是放进同一个
+        # Dockerfile：BuildKit 会并行跑互不依赖的 stage，crypto 与 curl / ngtcp2 /
+        # pycurl 抢同一台 4 核 runner——arm/v6 那次 crypto 在 Preparing metadata 上
+        # 两小时没推进，就是这种竞争。
+        #
+        # 没有拆成独立 job，是因为 job 级的 needs 是「整个矩阵」粒度：那样 amd64 的
+        # wheel 也得等 s390x 把 crypto 编完（约 117 分钟）才能开工。放在同一 job 内
+        # 顺序执行，竞争同样消失，各平台又互不等待。
+        #
+        # 缓存 scope 不带 line：cryptography 的产物与线路无关，ja3 线直接命中这里的层。
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./${{ matrix.crypto_file }}
+          target: artifacts
+          platforms: ${{ matrix.platform }}
+          outputs: type=local,dest=./dist-crypto
+          build-args: ${{ steps.args.outputs.crypto_args }}
+          provenance: false
+          cache-from: type=gha,scope=crypto-${{ matrix.arch }}${{ inputs.cache_bust }}
+          cache-to: type=gha,mode=max,scope=crypto-${{ matrix.arch }}${{ inputs.cache_bust }},ignore-error=true
       - name: Build artifacts
         uses: docker/build-push-action@v6
         with:
@@ -300,6 +337,9 @@ jobs:
           # artifacts 出口 = /wheels + /opt/curl-cli，第二段全靠它，不再回依赖 build stage
           target: artifacts
           platforms: ${{ matrix.platform }}
+          # cryptography 的 wheel 走命名上下文合并进 /wheels，本文件不再编译它
+          build-contexts: |
+            cryptowheels=./dist-crypto
           # 单平台才能用 local 导出；两个 registry 的镜像由第二段从这份产物重建
           outputs: type=local,dest=./dist
           build-args: ${{ steps.args.outputs.args }}
