@@ -109,7 +109,8 @@ loong64 构建需 `--build-arg BASE_IMAGE=ghcr.io/loong64/alpine:3.24`（官方 
 wheel 的构建与镜像的组装分两步：第一步产出 wheel 与 curl 命令行，第二步用这份产物组装镜像。
 两步之间可以用不同的架构环境（CI 里 arm 系列在原生 arm64 上编，组装统一在 x86_64）。
 
-cryptography 的 wheel 与线路无关，单独一套 Dockerfile，产物由命名构建上下文传进 pycurl 那一份：
+三个组件各有各的 Dockerfile，谁都不认识对方：cryptography 只编自己的 wheel，pycurl 只编
+pycurl，最后由 `dockerfiles/wheelhouse` 把两份产物合并成 wheelhouse：
 
 ```bash
 # ① cryptography 的 wheel（main 与 ja3 共用，只编一次）
@@ -117,28 +118,28 @@ docker buildx build --platform linux/arm64 --target artifacts \
     -f dockerfiles/cryptography/Dockerfile \
     --output type=local,dest=./dist-crypto .
 
-# ② pycurl 的 wheel 与 /opt/curl-cli；①的产物经 cryptowheels 并入 /wheels
+# ② pycurl 的 wheel 与 /opt/curl-cli
 docker buildx build --platform linux/arm64 --target artifacts \
     -f dockerfiles/pycurl/Dockerfile \
-    --build-context cryptowheels=./dist-crypto \
     --output type=local,dest=./dist .
 
-# ③ 可运行镜像
+# ③ wheelhouse：合并两份产物、重算索引与校验和（供上层 COPY --from / bind mount）
+docker buildx build --platform linux/arm64 --target wheelhouse \
+    -f dockerfiles/wheelhouse/Dockerfile \
+    --build-context pycurlwheels=./dist \
+    --build-context cryptowheels=./dist-crypto -t pycurl:wheelhouse .
+
+# ④ 可运行镜像（只装 pycurl，不需要 cryptography）
 docker buildx build --platform linux/arm64 --target runtime \
     -f dockerfiles/pycurl/Dockerfile \
     --build-context wheelsrc=./dist -t pycurl:latest .
 
-# ④ wheelhouse 镜像（供上层 COPY --from / bind mount）
-docker buildx build --platform linux/arm64 --target wheel-from-artifacts \
-    -f dockerfiles/pycurl/Dockerfile \
-    --build-context wheelsrc=./dist -t pycurl:wheelhouse .
-
-# 指纹伪装那条线把文件名换成 dockerfiles/pycurl/Dockerfile.ja3，其余三步相同
+# 指纹伪装那条线把 pycurl 的文件名换成 dockerfiles/pycurl/Dockerfile.ja3，其余相同
 ```
 
 `--target runtime` 不传 `--build-context wheelsrc` 会失败：镜像里必须有 pycurl，宁可报错也不要
-静默产出一个没有它的基座。同理，②不传 `cryptowheels` 也会失败——wheelhouse 缺 cryptography
-时不报错，问题会推迟到 QD 连 MySQL 8 才暴露。
+静默产出一个没有它的基座。③缺任何一个上下文同样会失败——wheelhouse 缺 cryptography 时不报错，
+问题会推迟到 QD 连 MySQL 8 才暴露。
 
 | 参数 | 默认 | 说明 |
 |---|---|---|

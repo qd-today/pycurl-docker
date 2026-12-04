@@ -10,26 +10,9 @@
 #
 # 镜像里不带 ddddocr / onnxruntime：OCR 由上层从各自的 wheelhouse 装。因此这条线同时供给
 # latest 与 lite-latest 两个 tag（同一个 manifest）。
-#
-# cryptography 的 wheel 不在这里编译：见 dockerfiles/cryptography/Dockerfile，它由独立
-# 的 CI job 产出，经 --build-context cryptowheels 合并进本文件的 /wheels。
 ARG ALPINE_VERSION=3.24
 # loong64 没有官方 alpine 镜像，构建时传 --build-arg BASE_IMAGE=ghcr.io/loong64/alpine:3.24
 ARG BASE_IMAGE=alpine:${ALPINE_VERSION}
-# 这里只用于：/wheels/component-versions 记录版本、自检时按版本装 wheel。真正的编译在
-# dockerfiles/cryptography/Dockerfile，两处默认值必须一致（check_versions.py 会比对）。
-ARG CRYPTOGRAPHY_VERSION=50.0.2
-
-########################################################################
-# cryptography wheel 的载体（占位 stage）
-#
-# 真正的 wheel 由 dockerfiles/cryptography 在独立 job 里编好，构建时用
-#   --build-context cryptowheels=<dir>
-# 覆盖这个 stage。占位并非装饰：没有它，BuildKit 会把 cryptowheels 当作镜像名去
-# registry 拉（docker.io/library/cryptowheels），报 "pull access denied"，与真实原因
-# 无关；有它时缺上下文会在 COPY 处报 "/wheels: not found"，一眼能定位。
-########################################################################
-FROM scratch AS cryptowheels
 
 ########################################################################
 # 构建：编译传输栈 + pycurl
@@ -47,8 +30,6 @@ ARG CURL_VERSION=8.23.0
 ARG NGTCP2_VERSION=1.25.0
 ARG NGHTTP3_VERSION=1.18.0
 ARG AUDITWHEEL_VERSION=6.8.2
-# 由全局 ARG 继承；这里重新声明才能在本 stage 的 RUN 里使用
-ARG CRYPTOGRAPHY_VERSION
 # 自动平台参数要在每个 stage 内重新声明才能用于 RUN
 ARG TARGETVARIANT
 
@@ -183,15 +164,6 @@ RUN set -eux; \
         --require-lib 'libngtcp2*.so.*' \
         --require-lib 'libnghttp3*.so.*'
 
-# cryptography 由独立的 Dockerfile（dockerfiles/cryptography）在单独的 job 里编译，
-# 通过命名构建上下文传进来：
-#   --build-context cryptowheels=dist-crypto
-# 不在这里编，是为了不与 curl / ngtcp2 / pycurl 抢 CPU，也让主线与 ja3 线共用同一份
-# 产物。缺这个上下文时 COPY 会直接失败（有意的 fail-closed），不会静默产出一个没有
-# cryptography 的 wheelhouse。索引、SHA256SUMS、NOTICE 仍由下面同一次
-# --emit-index --compliance 统一生成。
-COPY --from=cryptowheels /wheels/ /wheels/
-
 # apk 清单随 wheelhouse 发布，上层照单安装即可，不必各自维护
 COPY system-packages.txt /wheels/system-packages.txt
 
@@ -222,22 +194,17 @@ RUN set -eux; \
     printf '%s\n' \
         "curl=${CURL_VERSION}" \
         "ngtcp2=${NGTCP2_VERSION}" \
-        "nghttp3=${NGHTTP3_VERSION}" \
-        "cryptography=${CRYPTOGRAPHY_VERSION}" > /wheels/component-versions; \
+        "nghttp3=${NGHTTP3_VERSION}" > /wheels/component-versions; \
     cat /wheels/component-versions; \
     python3 /usr/local/bin/pack_wheel.py --emit-index --compliance --out-dir /wheels; \
     cd /wheels; \
     sha256sum ./*.whl > SHA256SUMS; \
     ls -l; \
     cat SHA256SUMS; \
-    apk add --no-cache py3-cffi; \
     if [ "${TARGETVARIANT}" = "v6" ]; then export _PYTHON_HOST_PLATFORM=linux-armv6l; fi; \
     python3 -m pip install --no-cache-dir --break-system-packages \
         --no-index --find-links /wheels "pycurl==${PYCURL_VERSION}"; \
-    python3 -m pip install --no-cache-dir --break-system-packages \
-        --no-index --find-links /wheels --no-deps "cryptography==${CRYPTOGRAPHY_VERSION}"; \
-    python3 -c "import pycurl; assert pycurl.version_info()[4] & pycurl.CURL_VERSION_HTTP3"; \
-    python3 -c "from cryptography.hazmat.primitives.asymmetric import rsa, padding; from cryptography.hazmat.primitives import hashes; k=rsa.generate_private_key(public_exponent=65537, key_size=2048); m=b'qd'; c=k.public_key().encrypt(m, padding.OAEP(mgf=padding.MGF1(hashes.SHA1()), algorithm=hashes.SHA1(), label=None)); assert k.decrypt(c, padding.OAEP(mgf=padding.MGF1(hashes.SHA1()), algorithm=hashes.SHA1(), label=None)) == m"
+    python3 -c "import pycurl; assert pycurl.version_info()[4] & pycurl.CURL_VERSION_HTTP3"
 
 ########################################################################
 # wheelhouse 出口（CI 用 --output type=local 或按 digest 推送）

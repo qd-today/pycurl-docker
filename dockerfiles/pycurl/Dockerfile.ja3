@@ -9,8 +9,6 @@
 #
 # 这条线同时供给 ja3-latest 与 ja3-lite-latest 两个 tag（同一个 manifest）。
 #
-# cryptography 的 wheel 不在这里编译：见 dockerfiles/cryptography/Dockerfile。
-#
 # curl-impersonate 用上游正式 tag v2.3.2（2026-10-30）。之前钉 commit 是因为上游
 # 短暂删过 v2.4.0 标签；现在 v2.3.2 是稳定 release，按 tag 拉取更可读。
 # tag 可变，构建时把解析出的 commit 打进日志便于追溯。
@@ -18,19 +16,6 @@
 # （ECH / ZSTD / PQC / HTTP/3），QUIC 后端为 ngtcp2 + BoringSSL，依赖按上游 pinned 版本静态编译。
 ARG ALPINE_VERSION=3.24
 ARG BASE_IMAGE=alpine:${ALPINE_VERSION}
-# 与主线同源：cryptography 供 QD 的 MySQL caching_sha2_password 使用
-ARG CRYPTOGRAPHY_VERSION=50.0.2
-
-########################################################################
-# cryptography wheel 的载体（占位 stage）
-#
-# 真正的 wheel 由 dockerfiles/cryptography 在独立 job 里编好，构建时用
-#   --build-context cryptowheels=<dir>
-# 覆盖这个 stage。占位并非装饰：没有它，BuildKit 会把 cryptowheels 当作镜像名去
-# registry 拉（docker.io/library/cryptowheels），报 "pull access denied"，与真实原因
-# 无关；有它时缺上下文会在 COPY 处报 "/wheels: not found"，一眼能定位。
-########################################################################
-FROM scratch AS cryptowheels
 
 ########################################################################
 # 构建
@@ -45,7 +30,6 @@ ARG TARGETVARIANT
 ARG PYCURL_VERSION=7.49.0
 ARG CURL_IMPERSONATE_TAG=v2.3.2
 ARG AUDITWHEEL_VERSION=6.8.2
-ARG CRYPTOGRAPHY_VERSION
 
 LABEL maintainer="a76yyyy <q981331502@163.com>"
 LABEL org.opencontainers.image.source=https://github.com/qd-today/pycurl-docker
@@ -153,11 +137,6 @@ RUN set -eux; \
         --require-lib 'libcurl*.so.4*' \
         --require-lib 'libstdc++*.so.6*'
 
-# 与主线一致：cryptography 的 wheel 由独立 job 编译，经命名构建上下文传进来
-# （--build-context cryptowheels=dist-crypto）。两条线共用同一份产物——cryptography
-# 与 BoringSSL 无关，没必要各编一遍。缺上下文时 COPY 直接失败，不会静默漏包。
-COPY --from=cryptowheels /wheels/ /wheels/
-
 COPY system-packages.txt /wheels/system-packages.txt
 
 # 把 curl 命令行收进 /opt/curl-cli：二进制 + 它实际链接的库。
@@ -179,22 +158,18 @@ RUN set -eux; \
 RUN set -eux; \
     mkdir -p /wheels; \
     curl_ver="$(/usr/bin/curl-impersonate --version | awk 'NR==1{print $2}')"; \
-    printf 'curl=%s\ncryptography=%s\n' "$curl_ver" "${CRYPTOGRAPHY_VERSION}" > /wheels/component-versions; \
+    printf 'curl=%s\n' "$curl_ver" > /wheels/component-versions; \
     cat /wheels/component-versions; \
     python3 /usr/local/bin/pack_wheel.py --emit-index --compliance --out-dir /wheels; \
     cd /wheels; \
     sha256sum ./*.whl > SHA256SUMS; \
     ls -l; \
     cat SHA256SUMS; \
-    apk add --no-cache py3-cffi; \
     if [ "${TARGETVARIANT}" = "v6" ]; then export _PYTHON_HOST_PLATFORM=linux-armv6l; fi; \
     python3 -m pip install --no-cache-dir --break-system-packages \
         --no-index --find-links /wheels "pycurl==${PYCURL_VERSION}"; \
-    python3 -m pip install --no-cache-dir --break-system-packages \
-        --no-index --find-links /wheels --no-deps "cryptography==${CRYPTOGRAPHY_VERSION}"; \
     python3 -c "import pycurl; assert pycurl.IMPERSONATE == 10999, 'IMPERSONATE patch not applied'"; \
-    python3 -c "import pycurl; assert pycurl.version_info()[4] & pycurl.CURL_VERSION_HTTP3"; \
-    python3 -c "from cryptography.hazmat.primitives.asymmetric import rsa, padding; from cryptography.hazmat.primitives import hashes; k=rsa.generate_private_key(public_exponent=65537, key_size=2048); m=b'qd'; c=k.public_key().encrypt(m, padding.OAEP(mgf=padding.MGF1(hashes.SHA1()), algorithm=hashes.SHA1(), label=None)); assert k.decrypt(c, padding.OAEP(mgf=padding.MGF1(hashes.SHA1()), algorithm=hashes.SHA1(), label=None)) == m"
+    python3 -c "import pycurl; assert pycurl.version_info()[4] & pycurl.CURL_VERSION_HTTP3"
 
 ########################################################################
 # wheelhouse 出口

@@ -89,6 +89,8 @@ wheel_matrix = [
     for p in plats
 ]
 
+# runtime 矩阵多带一个 wheelhouse_file：合并两份 wheel、生成索引与合规产物的是独立的
+# Dockerfile，它的输入是 pycurl 与 cryptography 各自的 artifacts，与线路无关。
 runtime_matrix = [
     {
         "platform": p,
@@ -96,6 +98,8 @@ runtime_matrix = [
         "runner": RUNTIME_RUNNER,
         "base_image": base_of(p),
         "file": os.environ["DOCKERFILE"],
+        "wheelhouse_file": os.environ.get("WHEELHOUSE_DOCKERFILE")
+        or "dockerfiles/wheelhouse/Dockerfile",
     }
     for p in plats
 ]

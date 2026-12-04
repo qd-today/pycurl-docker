@@ -32,6 +32,10 @@ on:
         description: 'cryptography 侧的 Dockerfile；两条线共用同一份，产物与线路无关'
         type: string
         default: 'dockerfiles/cryptography/Dockerfile'
+      wheelhouse_dockerfile:
+        description: '合并 wheel、生成索引与合规产物的 Dockerfile'
+        type: string
+        default: 'dockerfiles/wheelhouse/Dockerfile'
       latest_tags:
         description: '滚动 tag，空格分隔；多个别名指向同一个 manifest'
         type: string
@@ -212,6 +216,7 @@ jobs:
           LINE: ${{ inputs.line }}
           DOCKERFILE: ${{ inputs.dockerfile }}
           CRYPTO_DOCKERFILE: ${{ inputs.crypto_dockerfile }}
+          WHEELHOUSE_DOCKERFILE: ${{ inputs.wheelhouse_dockerfile }}
           ALPINE: ${{ inputs.alpine_version }}
         run: |
           # 矩阵逻辑在 .github/workflows/scripts/plan.py，这里只负责落到 $GITHUB_OUTPUT
@@ -337,9 +342,6 @@ jobs:
           # artifacts 出口 = /wheels + /opt/curl-cli，第二段全靠它，不再回依赖 build stage
           target: artifacts
           platforms: ${{ matrix.platform }}
-          # cryptography 的 wheel 走命名上下文合并进 /wheels，本文件不再编译它
-          build-contexts: |
-            cryptowheels=./dist-crypto
           # 单平台才能用 local 导出；两个 registry 的镜像由第二段从这份产物重建
           outputs: type=local,dest=./dist
           build-args: ${{ steps.args.outputs.args }}
@@ -357,6 +359,14 @@ jobs:
         with:
           name: artifacts-${{ matrix.arch }}
           path: dist
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload cryptography artifacts
+        # 与 pycurl 的产物分开传：合并发生在组装 job，pycurl 的 Dockerfile 不认识它
+        uses: actions/upload-artifact@v4
+        with:
+          name: crypto-${{ matrix.arch }}
+          path: dist-crypto
           retention-days: 1
           if-no-files-found: error
 
@@ -418,6 +428,12 @@ jobs:
         with:
           name: artifacts-${{ matrix.arch }}
           path: ./dist
+      - name: Download cryptography artifacts
+        # 合并发生在 wheelhouse 那一层，pycurl 的产物里没有它
+        uses: actions/download-artifact@v4
+        with:
+          name: crypto-${{ matrix.arch }}
+          path: ./dist-crypto
       - name: Guard - dockerfile exposes both exits
         # 双出口流水线要求 Dockerfile 同时有 `wheel` 与 `runtime` stage，缺一个时 buildx
         # 只会报 "target stage ... could not be found"，看不懂；这里提前给出明确错误
@@ -470,6 +486,13 @@ jobs:
             [ -z "$CR" ] || echo "CRYPTOGRAPHY_VERSION=$CR"
             [ -z "$BASE_IMAGE" ] || echo "BASE_IMAGE=$BASE_IMAGE"
             echo "__BUILD_ARGS__"
+            # wheelhouse 只认 ALPINE_VERSION / CRYPTOGRAPHY_VERSION / BASE_IMAGE，
+            # 传别的进去 buildx 会刷一堆 "not consumed" 告警
+            echo "crypto_args<<__CRYPTO_ARGS__"
+            [ -z "$A" ] || echo "ALPINE_VERSION=$A"
+            [ -z "$CR" ] || echo "CRYPTOGRAPHY_VERSION=$CR"
+            [ -z "$BASE_IMAGE" ] || echo "BASE_IMAGE=$BASE_IMAGE"
+            echo "__CRYPTO_ARGS__"
           } >> "$GITHUB_OUTPUT"
           echo "构建参数：PYCURL_VERSION=${V:-<默认>} CRYPTOGRAPHY_VERSION=${CR:-<默认>} CURL_VERSION=${CV:-<默认>} NGTCP2_VERSION=${N2:-<默认>} NGHTTP3_VERSION=${N3:-<默认>} ALPINE_VERSION=${A:-<默认>} BASE_IMAGE=${BASE_IMAGE:-<默认>}"
       - name: Set up QEMU
@@ -481,12 +504,13 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: ./${{ matrix.file }}
-          # 从产物重建 wheelhouse：不再编译，秒级完成
-          target: wheel-from-artifacts
+          file: ./${{ matrix.wheelhouse_file }}
+          # 合并 + 索引 + 合规：不编译，秒级完成
+          target: wheelhouse
           platforms: ${{ matrix.platform }}
           build-contexts: |
-            wheelsrc=./dist
+            pycurlwheels=./dist
+            cryptowheels=./dist-crypto
           # 两个 registry 各推一份 digest：publish 阶段才能用「各自的 registry 作为源」
           # 合并 manifest——跨 registry 复制层会被 ghcr 拒绝
           outputs: |
