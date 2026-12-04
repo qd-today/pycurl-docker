@@ -42,6 +42,7 @@ FROM ${BASE_IMAGE} AS maturin-build
 ARG APK_MIRROR=""
 ARG PIP_MIRROR=""
 ARG MATURIN_VERSION=1.14.1
+ARG TARGETVARIANT
 
 RUN if [ -n "${APK_MIRROR}" ]; then \
         sed -i "s|https://dl-cdn.alpinelinux.org|${APK_MIRROR%/}|g" /etc/apk/repositories; \
@@ -53,8 +54,13 @@ RUN if [ -n "${APK_MIRROR}" ]; then \
 RUN apk add --no-cache \
         build-base python3 py3-pip rust cargo
 
+# armv6 必须在这里就声明目标平台，与下面 crypto-build 的声明保持一致：QEMU 默认
+# CPU 报 armv7l，pip 会挑 `maturin-*-musllinux_1_1_armv7l.whl`；而安装那一步已经把
+# 平台声明成 linux-armv6l，标签对不上，报的是「找不到 maturin」这种看不出因果的错。
+# 声明之后取的是 maturin 专门发布的 `py3-none-linux_armv6l.whl`。
 RUN set -eux; \
     if [ -n "${PIP_MIRROR}" ]; then export PIP_INDEX_URL="${PIP_MIRROR}"; fi; \
+    if [ "${TARGETVARIANT}" = "v6" ]; then export _PYTHON_HOST_PLATFORM=linux-armv6l; fi; \
     mkdir -p /maturin; \
     python3 -m pip download --no-cache-dir --no-deps --only-binary=:all: \
         --dest /maturin "maturin==${MATURIN_VERSION}" \
