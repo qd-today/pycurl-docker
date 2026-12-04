@@ -19,7 +19,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent.parent
 FAILURES = []
 
-PLAN_KEYS = ['expected', 'full', 'runtime_matrix', 'smoke_matrix', 'wheel_matrix']
+PLAN_KEYS = ['crypto_matrix', 'expected', 'full', 'runtime_matrix', 'smoke_matrix', 'wheel_matrix']
 REPO_NAME = "pycurl-docker"
 DEV_TAGS = ['dev', 'lite-dev', 'ja3-dev', 'ja3-lite-dev']
 

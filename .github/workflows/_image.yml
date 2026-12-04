@@ -133,6 +133,7 @@ jobs:
       contents: read
     outputs:
       wheel_matrix: ${{ steps.plan.outputs.wheel_matrix }}
+      crypto_matrix: ${{ steps.plan.outputs.crypto_matrix }}
       runtime_matrix: ${{ steps.plan.outputs.runtime_matrix }}
       smoke_matrix: ${{ steps.plan.outputs.smoke_matrix }}
       expected: ${{ steps.plan.outputs.expected }}
@@ -224,12 +225,14 @@ jobs:
           python3 .github/workflows/scripts/plan.py > /tmp/plan.out
           echo "--- wheel 矩阵 ---"
           sed -n 's/^wheel_matrix=//p' /tmp/plan.out | python3 -m json.tool
+          echo "--- cryptography 矩阵 ---"
+          sed -n 's/^crypto_matrix=//p' /tmp/plan.out | python3 -m json.tool
           echo "--- runtime 矩阵 ---"
           sed -n 's/^runtime_matrix=//p' /tmp/plan.out | python3 -m json.tool
           echo "--- 冒烟矩阵 ---"
           sed -n 's/^smoke_matrix=//p' /tmp/plan.out | python3 -m json.tool
           echo "--- 其余 ---"
-          grep -Ev '^(wheel_matrix|runtime_matrix|smoke_matrix)=' /tmp/plan.out
+          grep -Ev '^(wheel_matrix|crypto_matrix|runtime_matrix|smoke_matrix)=' /tmp/plan.out
           cat /tmp/plan.out >> "$GITHUB_OUTPUT"
       - name: Note - subset build skips publish
         # run 绿只代表「构建 + 冒烟通过」，不代表发布。子集构建最容易在这里被误读，
@@ -237,6 +240,89 @@ jobs:
         if: ${{ steps.plan.outputs.full != 'true' }}
         run: |
           echo "::warning::本次为平台子集构建（${{ steps.plan.outputs.expected }}），publish 已跳过，不会发布任何镜像。"
+
+  # cryptography 与 pycurl 是两个独立 job，各自一个 runner，并行跑。
+  #
+  # 不放在同一个 Dockerfile 里：BuildKit 会并行执行互不依赖的 stage，crypto 与
+  # curl / ngtcp2 / pycurl 抢同一台 4 核 runner 的 CPU——arm/v6 那次 crypto 停在
+  # Preparing metadata 两小时没有推进，就是这种竞争。
+  #
+  # 也不放在同一个 job 里顺序执行：那样 pycurl 要排在 crypto 后面，s390x 上等于
+  # 117 分钟之后再干 20 分钟。拆成两个 job 后两者并行，等待只发生在组装 job 里。
+  #
+  # 矩阵不带 line 维度：cryptography 的产物与线路无关，主线与 ja3 线共用，缓存
+  # scope 也只按架构算。
+  build-crypto:
+    needs: plan
+    name: Crypto ${{ matrix.platform }}
+    if: ${{ needs.plan.outputs.skip != 'true' }}
+    runs-on: ${{ matrix.runner }}
+    # s390x 上没有 maturin 的 musllinux 轮子，要从 sdist 现编，单这一步就 ~98 分钟
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.crypto_matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Guard - dockerfile exposes artifacts exit
+        # 这个 Dockerfile 只产 wheel，不产镜像，出口是 artifacts。缺了就没法把产物
+        # 交给组装 job，而 buildx 只会报 "target stage could not be found"。
+        env:
+          DOCKERFILE: ${{ matrix.file }}
+        run: |
+          set -euo pipefail
+          if ! grep -qE "^FROM[[:space:]].*[[:space:]]AS[[:space:]]+artifacts[[:space:]]*$" "$DOCKERFILE"; then
+            echo "::error::${DOCKERFILE} 没有 \`AS artifacts\` 出口 stage，无法导出 wheel。"
+            exit 1
+          fi
+          echo "出口 stage 齐全（artifacts）"
+      - name: Compose build args
+        id: args
+        # 只传这个 Dockerfile 认识的三个参数，传别的 buildx 会刷 "not consumed" 告警
+        env:
+          A: ${{ inputs.alpine_version }}
+          CR: ${{ inputs.cryptography_version }}
+          BASE_IMAGE: ${{ matrix.base_image }}
+        run: |
+          set -euo pipefail
+          {
+            echo "crypto_args<<__CRYPTO_ARGS__"
+            [ -z "$A" ] || echo "ALPINE_VERSION=$A"
+            [ -z "$CR" ] || echo "CRYPTOGRAPHY_VERSION=$CR"
+            [ -z "$BASE_IMAGE" ] || echo "BASE_IMAGE=$BASE_IMAGE"
+            echo "__CRYPTO_ARGS__"
+          } >> "$GITHUB_OUTPUT"
+          echo "构建参数：CRYPTOGRAPHY_VERSION=${CR:-<默认>} ALPINE_VERSION=${A:-<默认>} BASE_IMAGE=${BASE_IMAGE:-<默认>}"
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build cryptography wheel
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./${{ matrix.file }}
+          target: artifacts
+          platforms: ${{ matrix.platform }}
+          outputs: type=local,dest=./dist-crypto
+          build-args: ${{ steps.args.outputs.crypto_args }}
+          provenance: false
+          cache-from: type=gha,scope=crypto-${{ matrix.arch }}${{ inputs.cache_bust }}
+          cache-to: type=gha,mode=max,scope=crypto-${{ matrix.arch }}${{ inputs.cache_bust }},ignore-error=true
+      - name: Show artifacts
+        run: |
+          set -euo pipefail
+          find dist-crypto -name '*.whl' | sort
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: crypto-${{ matrix.arch }}
+          path: dist-crypto
+          retention-days: 1
+          if-no-files-found: error
 
   # 第一段：编 wheel，把产物导出成 artifact。
   #
@@ -299,41 +385,12 @@ jobs:
             [ -z "$CR" ] || echo "CRYPTOGRAPHY_VERSION=$CR"
             [ -z "$BASE_IMAGE" ] || echo "BASE_IMAGE=$BASE_IMAGE"
             echo "__BUILD_ARGS__"
-            # 只给 cryptography 的 Dockerfile：它不认 PYCURL_VERSION / CURL_VERSION 等，
-            # 传过去 buildx 会刷 "not consumed" 的告警，日志里全是噪音
-            echo "crypto_args<<__CRYPTO_ARGS__"
-            [ -z "$A" ] || echo "ALPINE_VERSION=$A"
-            [ -z "$CR" ] || echo "CRYPTOGRAPHY_VERSION=$CR"
-            [ -z "$BASE_IMAGE" ] || echo "BASE_IMAGE=$BASE_IMAGE"
-            echo "__CRYPTO_ARGS__"
           } >> "$GITHUB_OUTPUT"
           echo "构建参数：PYCURL_VERSION=${V:-<默认>} CRYPTOGRAPHY_VERSION=${CR:-<默认>} CURL_VERSION=${CV:-<默认>} NGTCP2_VERSION=${N2:-<默认>} NGHTTP3_VERSION=${N3:-<默认>} ALPINE_VERSION=${A:-<默认>} BASE_IMAGE=${BASE_IMAGE:-<默认>}"
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
-      - name: Build cryptography wheel
-        # 单独一次 buildx 调用，与下面的 pycurl 构建顺序执行，而不是放进同一个
-        # Dockerfile：BuildKit 会并行跑互不依赖的 stage，crypto 与 curl / ngtcp2 /
-        # pycurl 抢同一台 4 核 runner——arm/v6 那次 crypto 在 Preparing metadata 上
-        # 两小时没推进，就是这种竞争。
-        #
-        # 没有拆成独立 job，是因为 job 级的 needs 是「整个矩阵」粒度：那样 amd64 的
-        # wheel 也得等 s390x 把 crypto 编完（约 117 分钟）才能开工。放在同一 job 内
-        # 顺序执行，竞争同样消失，各平台又互不等待。
-        #
-        # 缓存 scope 不带 line：cryptography 的产物与线路无关，ja3 线直接命中这里的层。
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./${{ matrix.crypto_file }}
-          target: artifacts
-          platforms: ${{ matrix.platform }}
-          outputs: type=local,dest=./dist-crypto
-          build-args: ${{ steps.args.outputs.crypto_args }}
-          provenance: false
-          cache-from: type=gha,scope=crypto-${{ matrix.arch }}${{ inputs.cache_bust }}
-          cache-to: type=gha,mode=max,scope=crypto-${{ matrix.arch }}${{ inputs.cache_bust }},ignore-error=true
       - name: Build artifacts
         uses: docker/build-push-action@v6
         with:
@@ -361,15 +418,6 @@ jobs:
           path: dist
           retention-days: 1
           if-no-files-found: error
-      - name: Upload cryptography artifacts
-        # 与 pycurl 的产物分开传：合并发生在组装 job，pycurl 的 Dockerfile 不认识它
-        uses: actions/upload-artifact@v4
-        with:
-          name: crypto-${{ matrix.arch }}
-          path: dist-crypto
-          retention-days: 1
-          if-no-files-found: error
-
       - name: Report dependencies to FOSSA
         # 把构建时实测的随包原生库交给 FOSSA：auditwheel 收进 <dist>.libs/ 的那些
         # 在 lockfile 里根本不可见，而 LGPL 风险恰好都在那里。
@@ -409,7 +457,7 @@ jobs:
   # uv 在那装 armv7l 的 wheel 会挂死（probe 实测两版 uv 都超时、pip 才能过）；
   # x86_64 + QEMU 下 Python 报 linux-armv7l，与 wheel 匹配，uv 装 1-2 秒。
   build:
-    needs: [plan, build-wheel]
+    needs: [plan, build-wheel, build-crypto]
     name: Runtime ${{ matrix.platform }}
     if: ${{ needs.plan.outputs.skip != 'true' && needs.build-wheel.result == 'success' }}
     runs-on: ${{ matrix.runner }}
@@ -516,10 +564,11 @@ jobs:
           outputs: |
             ${{ format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) }}
             ${{ format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.GHCR_IMAGE) }}
-          build-args: ${{ steps.args.outputs.args }}
+          # 合并层只认 ALPINE_VERSION / CRYPTOGRAPHY_VERSION / BASE_IMAGE
+          build-args: ${{ steps.args.outputs.crypto_args }}
           provenance: false
-          cache-from: type=gha,scope=pycurl-${{ inputs.line }}-${{ matrix.arch }}${{ inputs.cache_bust }}
-          cache-to: type=gha,mode=max,scope=pycurl-${{ inputs.line }}-${{ matrix.arch }}-runtime${{ inputs.cache_bust }},ignore-error=true
+          cache-from: type=gha,scope=wheelhouse-${{ matrix.arch }}${{ inputs.cache_bust }}
+          cache-to: type=gha,mode=max,scope=wheelhouse-${{ matrix.arch }}${{ inputs.cache_bust }},ignore-error=true
       - name: Build runtime image
         id: runtime
         uses: docker/build-push-action@v6

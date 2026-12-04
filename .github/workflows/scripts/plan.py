@@ -83,14 +83,27 @@ wheel_matrix = [
         "runner": wheel_runner(p),
         "base_image": base_of(p),
         "file": os.environ["DOCKERFILE"],
-        "crypto_file": os.environ.get("CRYPTO_DOCKERFILE")
-        or "dockerfiles/cryptography/Dockerfile",
     }
     for p in plats
 ]
 
 # runtime 矩阵多带一个 wheelhouse_file：合并两份 wheel、生成索引与合规产物的是独立的
 # Dockerfile，它的输入是 pycurl 与 cryptography 各自的 artifacts，与线路无关。
+# cryptography 与 pycurl 各自一个 job，并行跑在两个 runner 上：既不会抢同一批 CPU，
+# 也没有先后等待。两者的产物由组装 job（build）同时取用并合并。
+# 矩阵不带 line 维度——cryptography 的产物与线路无关，缓存 scope 也只按架构算。
+crypto_matrix = [
+    {
+        "platform": p,
+        "arch": arch_of(p),
+        "runner": wheel_runner(p),
+        "base_image": base_of(p),
+        "file": os.environ.get("CRYPTO_DOCKERFILE")
+        or "dockerfiles/cryptography/Dockerfile",
+    }
+    for p in plats
+]
+
 runtime_matrix = [
     {
         "platform": p,
@@ -118,6 +131,7 @@ smoke = [
 ]
 
 print("wheel_matrix=" + json.dumps({"include": wheel_matrix}))
+print("crypto_matrix=" + json.dumps({"include": crypto_matrix}))
 print("runtime_matrix=" + json.dumps({"include": runtime_matrix}))
 print("smoke_matrix=" + json.dumps({"include": smoke}))
 print("expected=" + ",".join(sorted(plats)))
