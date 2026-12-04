@@ -154,7 +154,11 @@ RUN set -eux; \
     python3 -c "import json, sys, urllib.request as u; v = sys.argv[1]; d = json.load(u.urlopen('https://pypi.org/pypi/cryptography/' + v + '/json', timeout=30)); url = [f['url'] for f in d['urls'] if f['packagetype'] == 'sdist'][0]; print('sdist:', url); u.urlretrieve(url, '/src/cryptography-' + v + '.tar.gz')" "${CRYPTOGRAPHY_VERSION}"; \
     tar -xzf "/src/cryptography-${CRYPTOGRAPHY_VERSION}.tar.gz" -C /src; \
     cd "/src/cryptography-${CRYPTOGRAPHY_VERSION}/src/rust"; \
-    CARGO_HTTP_TIMEOUT=30 CARGO_NET_RETRY=5 cargo fetch --locked; \
+    python3 -c "import urllib.request as u; u.urlopen('https://index.crates.io/config.json', timeout=20)" \
+        || { echo '::error::index.crates.io 不可达，cargo 无法取依赖'; exit 1; }; \
+    CARGO_HTTP_MULTIPLEXING=false CARGO_HTTP_TIMEOUT=30 CARGO_NET_RETRY=3 \
+        timeout 900 cargo fetch --locked \
+        || { echo '::error::cargo fetch 失败或超时（15 分钟上限）'; exit 1; }; \
     du -sh "${CARGO_HOME:-/root/.cargo}/registry"
 
 # 正式构建强制离线：依赖已在上层取齐，CARGO_NET_OFFLINE 让任何网络访问立刻失败，
