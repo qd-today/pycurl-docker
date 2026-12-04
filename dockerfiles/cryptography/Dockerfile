@@ -127,13 +127,18 @@ RUN set -eux; \
 # 必须写在 pip wheel 之前才生效——maturin 在构建时就定下标签。Cargo 侧同样显式指定
 # 目标，让 rustc 按 armv6 生成代码；QEMU_CPU 管住构建期新起的进程（build script、
 # 探测程序），使它们看到的是真实 CPU 而不是 QEMU 的默认模型。
+#
+# 这一层只做需要网络的事情：装 maturin、取 sdist、预取 cargo 依赖。
+#
+# 为什么要把联网动作单独拆出来：maturin 的 pep517 钩子在 "Preparing metadata" 阶段会
+# 执行 cargo metadata，后者需要更新 crates.io 索引，而这一步没有任何超时。网络抖动时
+# 表现为长时间零输出——CI 上见过在 Preparing metadata 上停 3 小时不动的记录，日志里
+# 连 "still running" 都不再刷新。给它加上超时与重试，让挂死变成可读的失败。
 RUN set -eux; \
     if [ -n "${PIP_MIRROR}" ]; then \
         pip_args="-i ${PIP_MIRROR}"; \
         export PIP_INDEX_URL="${PIP_MIRROR}"; \
     else pip_args=""; fi; \
-    arch_args=""; \
-    [ "${TARGETVARIANT}" != "v6" ] || arch_args="--expect-arch armv6l"; \
     if [ "${TARGETVARIANT}" = "v6" ]; then \
         export QEMU_CPU=arm1176; \
         export _PYTHON_HOST_PLATFORM=linux-armv6l; \
@@ -143,9 +148,27 @@ RUN set -eux; \
     python3 -m pip install --no-cache-dir --break-system-packages --no-index \
         --find-links /maturin "maturin==${MATURIN_VERSION}"; \
     maturin --version; \
-    python3 -m pip wheel --no-cache-dir --no-build-isolation --no-deps \
-        --no-binary cryptography ${pip_args} --wheel-dir /raw \
-        "cryptography==${CRYPTOGRAPHY_VERSION}"; \
+    mkdir -p /src; \
+    python3 -m pip download --no-cache-dir --no-deps --no-binary cryptography \
+        ${pip_args} --dest /src "cryptography==${CRYPTOGRAPHY_VERSION}"; \
+    tar -xzf "/src/cryptography-${CRYPTOGRAPHY_VERSION}.tar.gz" -C /src; \
+    cd "/src/cryptography-${CRYPTOGRAPHY_VERSION}/src/rust"; \
+    CARGO_HTTP_TIMEOUT=30 CARGO_NET_RETRY=5 cargo fetch --locked; \
+    du -sh "${CARGO_HOME:-/root/.cargo}/registry"
+
+# 正式构建强制离线：依赖已在上层取齐，CARGO_NET_OFFLINE 让任何网络访问立刻失败，
+# 而不是把整次构建挂死在 metadata 阶段。日志里也因此不会再出现索引更新。
+RUN set -eux; \
+    arch_args=""; \
+    [ "${TARGETVARIANT}" != "v6" ] || arch_args="--expect-arch armv6l"; \
+    if [ "${TARGETVARIANT}" = "v6" ]; then \
+        export QEMU_CPU=arm1176; \
+        export _PYTHON_HOST_PLATFORM=linux-armv6l; \
+        export AUDITWHEEL_ARCH=armv6l; \
+        export CARGO_BUILD_TARGET=armv6-alpine-linux-musleabihf; \
+    fi; \
+    CARGO_NET_OFFLINE=true python3 -m pip wheel --no-cache-dir --no-build-isolation \
+        --no-deps --wheel-dir /raw "/src/cryptography-${CRYPTOGRAPHY_VERSION}"; \
     python3 /usr/local/bin/pack_wheel.py \
         --wheel-dir /raw \
         --out-dir /wheels \
