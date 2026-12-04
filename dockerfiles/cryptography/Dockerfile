@@ -130,17 +130,19 @@ RUN set -eux; \
 #
 # 这一层只做需要网络的事情：装 maturin、取 sdist、预取 cargo 依赖。
 #
-# 为什么要把联网动作单独拆出来：maturin 的 pep517 钩子在 "Preparing metadata" 阶段会
-# 执行 cargo metadata，后者需要更新 crates.io 索引，而这一步没有任何超时。网络抖动时
-# 表现为长时间零输出——CI 上见过在 Preparing metadata 上停 3 小时不动的记录，日志里
-# 连 "still running" 都不再刷新。给它加上超时与重试，让挂死变成可读的失败。
+# 为什么不能直接用 `pip download --no-binary cryptography` 取 sdist：它为了解析依赖
+# 同样要走 PEP 517 的 prepare_metadata，于是又调一次 `cargo metadata` 去更新 crates.io
+# 索引——那不是编译，是下载阶段的元数据查询，没有任何超时。CI 上见过它卡在
+# "Preparing metadata" 三小时不动，而真正的编译根本还没开始。
+#
+# 因此这里按 URL 直接取 tarball（从 PyPI 的 JSON 接口解析），完全不经过 PEP 517；
+# 依赖预取交给 cargo fetch，并给它明确的超时与重试，失败可读。
 RUN set -eux; \
     if [ -n "${PIP_MIRROR}" ]; then \
         pip_args="-i ${PIP_MIRROR}"; \
         export PIP_INDEX_URL="${PIP_MIRROR}"; \
     else pip_args=""; fi; \
     if [ "${TARGETVARIANT}" = "v6" ]; then \
-        export QEMU_CPU=arm1176; \
         export _PYTHON_HOST_PLATFORM=linux-armv6l; \
         export AUDITWHEEL_ARCH=armv6l; \
         export CARGO_BUILD_TARGET=armv6-alpine-linux-musleabihf; \
@@ -149,8 +151,7 @@ RUN set -eux; \
         --find-links /maturin "maturin==${MATURIN_VERSION}"; \
     maturin --version; \
     mkdir -p /src; \
-    python3 -m pip download --no-cache-dir --no-deps --no-binary cryptography \
-        ${pip_args} --dest /src "cryptography==${CRYPTOGRAPHY_VERSION}"; \
+    python3 -c "import json, sys, urllib.request as u; v = sys.argv[1]; d = json.load(u.urlopen('https://pypi.org/pypi/cryptography/' + v + '/json', timeout=30)); url = [f['url'] for f in d['urls'] if f['packagetype'] == 'sdist'][0]; print('sdist:', url); u.urlretrieve(url, '/src/cryptography-' + v + '.tar.gz')" "${CRYPTOGRAPHY_VERSION}"; \
     tar -xzf "/src/cryptography-${CRYPTOGRAPHY_VERSION}.tar.gz" -C /src; \
     cd "/src/cryptography-${CRYPTOGRAPHY_VERSION}/src/rust"; \
     CARGO_HTTP_TIMEOUT=30 CARGO_NET_RETRY=5 cargo fetch --locked; \
@@ -158,11 +159,14 @@ RUN set -eux; \
 
 # 正式构建强制离线：依赖已在上层取齐，CARGO_NET_OFFLINE 让任何网络访问立刻失败，
 # 而不是把整次构建挂死在 metadata 阶段。日志里也因此不会再出现索引更新。
+#
+# 这里不再设 QEMU_CPU=arm1176：指令集由 CARGO_BUILD_TARGET 决定，产物由 pack_wheel.py
+# 的 Tag_CPU_arch 断言复核；把 QEMU 压到 ARM1176 模型只会让编译慢一个数量级，且对产物
+# 没有任何增益。
 RUN set -eux; \
     arch_args=""; \
     [ "${TARGETVARIANT}" != "v6" ] || arch_args="--expect-arch armv6l"; \
     if [ "${TARGETVARIANT}" = "v6" ]; then \
-        export QEMU_CPU=arm1176; \
         export _PYTHON_HOST_PLATFORM=linux-armv6l; \
         export AUDITWHEEL_ARCH=armv6l; \
         export CARGO_BUILD_TARGET=armv6-alpine-linux-musleabihf; \
