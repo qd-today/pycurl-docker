@@ -136,7 +136,12 @@ RUN set -eux; \
 # "Preparing metadata" 三小时不动，而真正的编译根本还没开始。
 #
 # 因此这里按 URL 直接取 tarball（从 PyPI 的 JSON 接口解析），完全不经过 PEP 517；
-# 依赖预取交给 cargo fetch，并给它明确的超时与重试，失败可读。
+# 依赖预取交给 cargo fetch。
+#
+# cargo fetch 用「有限重试 + 硬超时」而不是调小 HTTP 超时：设过
+# CARGO_HTTP_TIMEOUT / CARGO_HTTP_MULTIPLEXING=false 的那两次，反而在 Updating
+# crates.io index 上停滞到超时；同一环境下不设这些变量时 3 秒就取完了全部依赖。
+# 说明问题在链路的间歇性，不在客户端参数——外层 timeout 才能把停转换成可重试的失败。
 RUN set -eux; \
     if [ -n "${PIP_MIRROR}" ]; then \
         pip_args="-i ${PIP_MIRROR}"; \
@@ -154,11 +159,12 @@ RUN set -eux; \
     python3 -c "import json, sys, urllib.request as u; v = sys.argv[1]; d = json.load(u.urlopen('https://pypi.org/pypi/cryptography/' + v + '/json', timeout=30)); url = [f['url'] for f in d['urls'] if f['packagetype'] == 'sdist'][0]; print('sdist:', url); u.urlretrieve(url, '/src/cryptography-' + v + '.tar.gz')" "${CRYPTOGRAPHY_VERSION}"; \
     tar -xzf "/src/cryptography-${CRYPTOGRAPHY_VERSION}.tar.gz" -C /src; \
     cd "/src/cryptography-${CRYPTOGRAPHY_VERSION}/src/rust"; \
-    python3 -c "import urllib.request as u; u.urlopen('https://index.crates.io/config.json', timeout=20)" \
-        || { echo '::error::index.crates.io 不可达，cargo 无法取依赖'; exit 1; }; \
-    CARGO_HTTP_MULTIPLEXING=false CARGO_HTTP_TIMEOUT=30 CARGO_NET_RETRY=3 \
-        timeout 900 cargo fetch --locked \
-        || { echo '::error::cargo fetch 失败或超时（15 分钟上限）'; exit 1; }; \
+    ok=0; \
+    for i in 1 2 3; do \
+        timeout 600 cargo fetch --locked && { ok=1; break; }; \
+        echo "cargo fetch 第 $i 次未完成，重试"; sleep 15; \
+    done; \
+    [ "$ok" = "1" ] || { echo '::error::cargo fetch 连续三次失败或超时'; exit 1; }; \
     du -sh "${CARGO_HOME:-/root/.cargo}/registry"
 
 # 正式构建强制离线：依赖已在上层取齐，CARGO_NET_OFFLINE 让任何网络访问立刻失败，
