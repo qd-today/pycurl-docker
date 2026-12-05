@@ -2,11 +2,14 @@
 #
 # pycurl（不含 IMPERSONATE）：自编 curl + ngtcp2 / nghttp3，TLS 用 Alpine 的 OpenSSL 3.5
 #
-# 三个出口：
-#   build   编译 ngtcp2 / nghttp3 / curl 与 pycurl，auditwheel 把 DT_NEEDED 闭包收进
-#           pycurl.libs/，产出 /wheels（wheel + SHA256SUMS + system-packages.txt + 索引）
-#   wheel   FROM scratch，只有 /wheels —— wheelhouse 镜像，供上层 bind mount 消费
-#   runtime 只从 wheelhouse 装 pycurl，没有编译工具，也没有 /wheels
+# 两个出口：
+#   build     编译 ngtcp2 / nghttp3 / curl 与 pycurl，auditwheel 把 DT_NEEDED 闭包收进
+#             pycurl.libs/，产出 /wheels 与 /opt/curl-cli
+#   artifacts FROM scratch 导出上面两者（两段式构建的接缝，产物给组装 job）
+#   runtime   只从产物装 pycurl，没有编译工具，也没有 /wheels
+#
+# 合并 cryptography 的 wheel、生成索引与合规文书不在这里：那是 dockerfiles/wheelhouse
+# 的职责，本文件因此完全不需要知道 cryptography 存在。
 #
 # 镜像里不带 ddddocr / onnxruntime：OCR 由上层从各自的 wheelhouse 装。因此这条线同时供给
 # latest 与 lite-latest 两个 tag（同一个 manifest）。
@@ -207,13 +210,6 @@ RUN set -eux; \
     python3 -c "import pycurl; assert pycurl.version_info()[4] & pycurl.CURL_VERSION_HTTP3"
 
 ########################################################################
-# wheelhouse 出口（CI 用 --output type=local 或按 digest 推送）
-########################################################################
-FROM scratch AS wheel
-
-COPY --from=build /wheels/ /wheels/
-
-########################################################################
 # 编译产物（两段式构建的第一段导出物）
 #
 # 除 wheel 外还带上 curl 命令行二进制：runtime 阶段要用它，不然 runtime 只能回头
@@ -235,22 +231,12 @@ COPY --from=build /opt/curl-cli/ /opt/curl-cli/
 # armv7l 的 wheel 会挂死（实测 A/B 两组都超时，pip 能过但慢一步）。
 #
 # 用法：
-#   1) docker buildx build --target wheel --output type=local,dest=dist .
+#   1) docker buildx build --target artifacts --output type=local,dest=dist .
 #   2) docker buildx build --target runtime --build-context wheelsrc=dist .
 # 单步 docker build 会因为没有 wheelsrc 而失败（/w 为空），这是有意的：宁可报错，
 # 也不要静默构建出一个没有 pycurl 的镜像。
 ########################################################################
 FROM scratch AS wheelsrc
-
-########################################################################
-# 从产物构造 wheelhouse 镜像（两段式的第二段，不需要重新编译）
-#
-#   docker buildx build --target wheel-from-artifacts \
-#     --build-context wheelsrc=dist .
-########################################################################
-FROM scratch AS wheel-from-artifacts
-
-COPY --from=wheelsrc /wheels /wheels
 
 ########################################################################
 # 运行时出口：只有解释器 + wheelhouse 里的 pycurl，没有编译工具、没有 OCR

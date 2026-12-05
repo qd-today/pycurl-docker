@@ -4,19 +4,22 @@ name: _Image (reusable)
 # 产出 **wheelhouse 镜像** 与 **runtime 镜像**，逐平台冒烟，全绿且平台集合完整才分别合并
 # 两套 manifest 发布。
 #
-# Dockerfile 的两个出口 stage：
-#   * `--target wheel`   → `FROM scratch` + `/wheels`（pycurl wheel、SHA256SUMS、
-#                          system-packages.txt、PEP 503 索引）。镜像本身就是 wheel 的载体：
-#                          按 digest 推送，使用者 `docker build --mount=from=<tag>` 即可取用。
-#   * `--target runtime` → `alpine` + Python 3.14 + 已装好的 pycurl（里面**没有** /wheels）。
+# 三类 Dockerfile，各自只认识自己的输入：
+#   * dockerfiles/cryptography → `--target artifacts`：只产 cryptography 的 wheel
+#   * dockerfiles/pycurl       → `--target artifacts`（pycurl wheel + curl 命令行）
+#                                `--target runtime`（alpine + Python + 已装好的 pycurl）
+#   * dockerfiles/wheelhouse   → `--target wheelhouse`：合并两份产物、生成索引与合规文书，
+#                                按 digest 推送，使用者 `docker build --mount=from=<tag>` 取用
 #
-# 阶段划分（与 onnxruntime-docker 一致的四段解耦）：
-#   1) plan   ：算出构建分组、冒烟矩阵、平台全集与「是否全量」，下游只吃 outputs
-#   2) build  ：每个架构组一个 job，一次编译两个出口（build 阶段共享，不重复编译）；
-#               发布模式两个出口各自 push-by-digest（不产任何中间 tag）
-#   3) smoke  ：每个平台一个 job，**直接跑 runtime 镜像**，验的是使用者拿到的那个镜像本身
-#   4) publish：全部构建 + 全部冒烟通过、且平台集合完整，才合并 manifest；同一条线的
-#               滚动 tag 与 lite 别名用一次 imagetools create 挂到同一个 manifest 上
+# 阶段划分（五段，组件之间只通过产物耦合）：
+#   1) plan        ：算出三个矩阵（cryptography / pycurl / 组装）、平台全集与「是否全量」
+#   2) build-crypto：每平台一个 job，只编 cryptography 的 wheel，产出 crypto-<arch>
+#   3) build-wheel ：每平台一个 job，只编 pycurl 与 curl 命令行，产出 artifacts-<arch>
+#                    2 与 3 并行，互不依赖；两者都不含对方的代码
+#   4) build       ：每平台一个 job，合并上面两份产物 → wheelhouse 镜像 + runtime 镜像，
+#                    各自 push-by-digest（不产任何中间 tag）
+#   5) smoke/publish：直接跑 runtime 镜像；全绿且平台集合完整才合并 manifest，滚动 tag 与
+#                    lite 别名用一次 imagetools create 挂到同一个 manifest 上
 on:
   workflow_call:
     inputs:
@@ -25,9 +28,17 @@ on:
         type: string
         required: true
       dockerfile:
-        description: '该线的 Dockerfile'
+        description: '该线 pycurl 侧的 Dockerfile（dockerfiles/pycurl/Dockerfile*）'
         type: string
         required: true
+      crypto_dockerfile:
+        description: 'cryptography 侧的 Dockerfile；两条线共用同一份，产物与线路无关'
+        type: string
+        default: 'dockerfiles/cryptography/Dockerfile'
+      wheelhouse_dockerfile:
+        description: '合并 wheel、生成索引与合规产物的 Dockerfile'
+        type: string
+        default: 'dockerfiles/wheelhouse/Dockerfile'
       latest_tags:
         description: '滚动 tag，空格分隔；多个别名指向同一个 manifest'
         type: string
@@ -88,6 +99,10 @@ on:
         description: '覆盖 Dockerfile 中的 PYCURL_VERSION（留空 = 用默认值）'
         type: string
         default: ''
+      cryptography_version:
+        description: '覆盖 Dockerfile 中的 CRYPTOGRAPHY_VERSION（留空 = 用默认值）'
+        type: string
+        default: ''
       force:
         description: '强制重新构建（默认会跳过「仅文档改动」或「该 commit 已验证过」的重复运行）'
         type: boolean
@@ -121,6 +136,7 @@ jobs:
       contents: read
     outputs:
       wheel_matrix: ${{ steps.plan.outputs.wheel_matrix }}
+      crypto_matrix: ${{ steps.plan.outputs.crypto_matrix }}
       runtime_matrix: ${{ steps.plan.outputs.runtime_matrix }}
       smoke_matrix: ${{ steps.plan.outputs.smoke_matrix }}
       expected: ${{ steps.plan.outputs.expected }}
@@ -144,6 +160,7 @@ jobs:
         id: changes
         env:
           DOCKERFILE: ${{ inputs.dockerfile }}
+          CRYPTO_DOCKERFILE: ${{ inputs.crypto_dockerfile }}
           WORKFLOW_NAME: ${{ github.workflow }}
         run: |
           set -euo pipefail
@@ -176,7 +193,7 @@ jobs:
                 relevant=1 ;;
               ".github/workflows/${WORKFLOW_NAME}.yml")
                 relevant=1 ;;
-              "$DOCKERFILE")
+              "$DOCKERFILE"|"$CRYPTO_DOCKERFILE"|dockerfiles/*)
                 relevant=1 ;;
             esac
           done <<EOF
@@ -202,6 +219,8 @@ jobs:
           NATIVE_RISCV: ${{ inputs.native_riscv && 'true' || 'false' }}
           LINE: ${{ inputs.line }}
           DOCKERFILE: ${{ inputs.dockerfile }}
+          CRYPTO_DOCKERFILE: ${{ inputs.crypto_dockerfile }}
+          WHEELHOUSE_DOCKERFILE: ${{ inputs.wheelhouse_dockerfile }}
           ALPINE: ${{ inputs.alpine_version }}
         run: |
           # 矩阵逻辑在 .github/workflows/scripts/plan.py，这里只负责落到 $GITHUB_OUTPUT
@@ -209,12 +228,14 @@ jobs:
           python3 .github/workflows/scripts/plan.py > /tmp/plan.out
           echo "--- wheel 矩阵 ---"
           sed -n 's/^wheel_matrix=//p' /tmp/plan.out | python3 -m json.tool
+          echo "--- cryptography 矩阵 ---"
+          sed -n 's/^crypto_matrix=//p' /tmp/plan.out | python3 -m json.tool
           echo "--- runtime 矩阵 ---"
           sed -n 's/^runtime_matrix=//p' /tmp/plan.out | python3 -m json.tool
           echo "--- 冒烟矩阵 ---"
           sed -n 's/^smoke_matrix=//p' /tmp/plan.out | python3 -m json.tool
           echo "--- 其余 ---"
-          grep -Ev '^(wheel_matrix|runtime_matrix|smoke_matrix)=' /tmp/plan.out
+          grep -Ev '^(wheel_matrix|crypto_matrix|runtime_matrix|smoke_matrix)=' /tmp/plan.out
           cat /tmp/plan.out >> "$GITHUB_OUTPUT"
       - name: Note - subset build skips publish
         # run 绿只代表「构建 + 冒烟通过」，不代表发布。子集构建最容易在这里被误读，
@@ -222,6 +243,89 @@ jobs:
         if: ${{ steps.plan.outputs.full != 'true' }}
         run: |
           echo "::warning::本次为平台子集构建（${{ steps.plan.outputs.expected }}），publish 已跳过，不会发布任何镜像。"
+
+  # cryptography 与 pycurl 是两个独立 job，各自一个 runner，并行跑。
+  #
+  # 不放在同一个 Dockerfile 里：BuildKit 会并行执行互不依赖的 stage，crypto 与
+  # curl / ngtcp2 / pycurl 抢同一台 4 核 runner 的 CPU——arm/v6 那次 crypto 停在
+  # Preparing metadata 两小时没有推进，就是这种竞争。
+  #
+  # 也不放在同一个 job 里顺序执行：那样 pycurl 要排在 crypto 后面，s390x 上等于
+  # 117 分钟之后再干 20 分钟。拆成两个 job 后两者并行，等待只发生在组装 job 里。
+  #
+  # 矩阵不带 line 维度：cryptography 的产物与线路无关，主线与 ja3 线共用，缓存
+  # scope 也只按架构算。
+  build-crypto:
+    needs: plan
+    name: Crypto ${{ matrix.platform }}
+    if: ${{ needs.plan.outputs.skip != 'true' }}
+    runs-on: ${{ matrix.runner }}
+    # s390x 上没有 maturin 的 musllinux 轮子，要从 sdist 现编，单这一步就 ~98 分钟
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.crypto_matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Guard - dockerfile exposes artifacts exit
+        # 这个 Dockerfile 只产 wheel，不产镜像，出口是 artifacts。缺了就没法把产物
+        # 交给组装 job，而 buildx 只会报 "target stage could not be found"。
+        env:
+          DOCKERFILE: ${{ matrix.file }}
+        run: |
+          set -euo pipefail
+          if ! grep -qE "^FROM[[:space:]].*[[:space:]]AS[[:space:]]+artifacts[[:space:]]*$" "$DOCKERFILE"; then
+            echo "::error::${DOCKERFILE} 没有 \`AS artifacts\` 出口 stage，无法导出 wheel。"
+            exit 1
+          fi
+          echo "出口 stage 齐全（artifacts）"
+      - name: Compose build args
+        id: args
+        # 只传这个 Dockerfile 认识的三个参数，传别的 buildx 会刷 "not consumed" 告警
+        env:
+          A: ${{ inputs.alpine_version }}
+          CR: ${{ inputs.cryptography_version }}
+          BASE_IMAGE: ${{ matrix.base_image }}
+        run: |
+          set -euo pipefail
+          {
+            echo "crypto_args<<__CRYPTO_ARGS__"
+            [ -z "$A" ] || echo "ALPINE_VERSION=$A"
+            [ -z "$CR" ] || echo "CRYPTOGRAPHY_VERSION=$CR"
+            [ -z "$BASE_IMAGE" ] || echo "BASE_IMAGE=$BASE_IMAGE"
+            echo "__CRYPTO_ARGS__"
+          } >> "$GITHUB_OUTPUT"
+          echo "构建参数：CRYPTOGRAPHY_VERSION=${CR:-<默认>} ALPINE_VERSION=${A:-<默认>} BASE_IMAGE=${BASE_IMAGE:-<默认>}"
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build cryptography wheel
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./${{ matrix.file }}
+          target: artifacts
+          platforms: ${{ matrix.platform }}
+          outputs: type=local,dest=./dist-crypto
+          build-args: ${{ steps.args.outputs.crypto_args }}
+          provenance: false
+          cache-from: type=gha,scope=crypto-${{ matrix.arch }}${{ inputs.cache_bust }}
+          cache-to: type=gha,mode=max,scope=crypto-${{ matrix.arch }}${{ inputs.cache_bust }},ignore-error=true
+      - name: Show artifacts
+        run: |
+          set -euo pipefail
+          find dist-crypto -name '*.whl' | sort
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: crypto-${{ matrix.arch }}
+          path: dist-crypto
+          retention-days: 1
+          if-no-files-found: error
 
   # 第一段：编 wheel，把产物导出成 artifact。
   #
@@ -234,7 +338,9 @@ jobs:
     name: Wheel ${{ matrix.platform }}
     if: ${{ needs.plan.outputs.skip != 'true' }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+    # 这个 job 顺序跑两段：cryptography 与 pycurl。s390x 上单是编译 maturin 就要
+    # ~98 分钟，整段 crypto 117 分钟，原来的 120 分钟上限会在收尾前把 job 掐掉。
+    timeout-minutes: 300
     permissions:
       contents: read
     strategy:
@@ -244,19 +350,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Guard - dockerfile exposes both exits
-        # 双出口流水线要求 Dockerfile 同时有 `wheel` 与 `runtime` stage，缺一个时 buildx
+        # 流水线要求 Dockerfile 同时有 `artifacts` 与 `runtime` stage，缺一个时 buildx
         # 只会报 "target stage ... could not be found"，看不懂；这里提前给出明确错误
         env:
           DOCKERFILE: ${{ matrix.file }}
         run: |
           set -euo pipefail
-          for stage in wheel runtime; do
+          for stage in artifacts runtime; do
             if ! grep -qE "^FROM[[:space:]].*[[:space:]]AS[[:space:]]+${stage}[[:space:]]*$" "$DOCKERFILE"; then
-              echo "::error::${DOCKERFILE} 没有 \`AS ${stage}\` 出口 stage，双出口流水线无法构建。"
+              echo "::error::${DOCKERFILE} 没有 \`AS ${stage}\` 出口 stage，流水线无法构建。"
               exit 1
             fi
           done
-          echo "出口 stage 齐全（wheel + runtime）"
+          echo "出口 stage 齐全（artifacts + runtime）"
       - name: Compose build args
         id: args
         # 只在非空时传 PYCURL_VERSION：直接传空串会把 Dockerfile 里的默认值覆盖成空，
@@ -268,6 +374,7 @@ jobs:
           CV: ${{ inputs.curl_version }}
           N2: ${{ inputs.ngtcp2_version }}
           N3: ${{ inputs.nghttp3_version }}
+          CR: ${{ inputs.cryptography_version }}
           BASE_IMAGE: ${{ matrix.base_image }}
         run: |
           set -euo pipefail
@@ -313,7 +420,6 @@ jobs:
           path: dist
           retention-days: 1
           if-no-files-found: error
-
       - name: Report dependencies to FOSSA
         # 把构建时实测的随包原生库交给 FOSSA：auditwheel 收进 <dist>.libs/ 的那些
         # 在 lockfile 里根本不可见，而 LGPL 风险恰好都在那里。
@@ -353,7 +459,7 @@ jobs:
   # uv 在那装 armv7l 的 wheel 会挂死（probe 实测两版 uv 都超时、pip 才能过）；
   # x86_64 + QEMU 下 Python 报 linux-armv7l，与 wheel 匹配，uv 装 1-2 秒。
   build:
-    needs: [plan, build-wheel]
+    needs: [plan, build-wheel, build-crypto]
     name: Runtime ${{ matrix.platform }}
     if: ${{ needs.plan.outputs.skip != 'true' && needs.build-wheel.result == 'success' }}
     runs-on: ${{ matrix.runner }}
@@ -372,20 +478,26 @@ jobs:
         with:
           name: artifacts-${{ matrix.arch }}
           path: ./dist
+      - name: Download cryptography artifacts
+        # 合并发生在 wheelhouse 那一层，pycurl 的产物里没有它
+        uses: actions/download-artifact@v4
+        with:
+          name: crypto-${{ matrix.arch }}
+          path: ./dist-crypto
       - name: Guard - dockerfile exposes both exits
-        # 双出口流水线要求 Dockerfile 同时有 `wheel` 与 `runtime` stage，缺一个时 buildx
+        # 流水线要求 Dockerfile 同时有 `artifacts` 与 `runtime` stage，缺一个时 buildx
         # 只会报 "target stage ... could not be found"，看不懂；这里提前给出明确错误
         env:
           DOCKERFILE: ${{ matrix.file }}
         run: |
           set -euo pipefail
-          for stage in wheel runtime; do
+          for stage in artifacts runtime; do
             if ! grep -qE "^FROM[[:space:]].*[[:space:]]AS[[:space:]]+${stage}[[:space:]]*$" "$DOCKERFILE"; then
-              echo "::error::${DOCKERFILE} 没有 \`AS ${stage}\` 出口 stage，双出口流水线无法构建。"
+              echo "::error::${DOCKERFILE} 没有 \`AS ${stage}\` 出口 stage，流水线无法构建。"
               exit 1
             fi
           done
-          echo "出口 stage 齐全（wheel + runtime）"
+          echo "出口 stage 齐全（artifacts + runtime）"
       - name: Login to Docker Hub
         if: env.PUBLISH == 'true'
         uses: docker/login-action@v3
@@ -410,6 +522,7 @@ jobs:
           CV: ${{ inputs.curl_version }}
           N2: ${{ inputs.ngtcp2_version }}
           N3: ${{ inputs.nghttp3_version }}
+          CR: ${{ inputs.cryptography_version }}
           BASE_IMAGE: ${{ matrix.base_image }}
         run: |
           set -euo pipefail
@@ -422,8 +535,15 @@ jobs:
             [ -z "$N3" ] || echo "NGHTTP3_VERSION=$N3"
             [ -z "$BASE_IMAGE" ] || echo "BASE_IMAGE=$BASE_IMAGE"
             echo "__BUILD_ARGS__"
+            # wheelhouse 只认 ALPINE_VERSION / CRYPTOGRAPHY_VERSION / BASE_IMAGE，
+            # 传别的进去 buildx 会刷一堆 "not consumed" 告警
+            echo "crypto_args<<__CRYPTO_ARGS__"
+            [ -z "$A" ] || echo "ALPINE_VERSION=$A"
+            [ -z "$CR" ] || echo "CRYPTOGRAPHY_VERSION=$CR"
+            [ -z "$BASE_IMAGE" ] || echo "BASE_IMAGE=$BASE_IMAGE"
+            echo "__CRYPTO_ARGS__"
           } >> "$GITHUB_OUTPUT"
-          echo "构建参数：PYCURL_VERSION=${V:-<默认>} CURL_VERSION=${CV:-<默认>} NGTCP2_VERSION=${N2:-<默认>} NGHTTP3_VERSION=${N3:-<默认>} ALPINE_VERSION=${A:-<默认>} BASE_IMAGE=${BASE_IMAGE:-<默认>}"
+          echo "构建参数：PYCURL_VERSION=${V:-<默认>} CRYPTOGRAPHY_VERSION=${CR:-<默认>} CURL_VERSION=${CV:-<默认>} NGTCP2_VERSION=${N2:-<默认>} NGHTTP3_VERSION=${N3:-<默认>} ALPINE_VERSION=${A:-<默认>} BASE_IMAGE=${BASE_IMAGE:-<默认>}"
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
       - name: Set up Docker Buildx
@@ -433,21 +553,23 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: ./${{ matrix.file }}
-          # 从产物重建 wheelhouse：不再编译，秒级完成
-          target: wheel-from-artifacts
+          file: ./${{ matrix.wheelhouse_file }}
+          # 合并 + 索引 + 合规：不编译，秒级完成
+          target: wheelhouse
           platforms: ${{ matrix.platform }}
           build-contexts: |
-            wheelsrc=./dist
+            pycurlwheels=./dist
+            cryptowheels=./dist-crypto
           # 两个 registry 各推一份 digest：publish 阶段才能用「各自的 registry 作为源」
           # 合并 manifest——跨 registry 复制层会被 ghcr 拒绝
           outputs: |
             ${{ format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) }}
             ${{ format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.GHCR_IMAGE) }}
-          build-args: ${{ steps.args.outputs.args }}
+          # 合并层只认 ALPINE_VERSION / CRYPTOGRAPHY_VERSION / BASE_IMAGE
+          build-args: ${{ steps.args.outputs.crypto_args }}
           provenance: false
-          cache-from: type=gha,scope=pycurl-${{ inputs.line }}-${{ matrix.arch }}${{ inputs.cache_bust }}
-          cache-to: type=gha,mode=max,scope=pycurl-${{ inputs.line }}-${{ matrix.arch }}-runtime${{ inputs.cache_bust }},ignore-error=true
+          cache-from: type=gha,scope=wheelhouse-${{ matrix.arch }}${{ inputs.cache_bust }}
+          cache-to: type=gha,mode=max,scope=wheelhouse-${{ matrix.arch }}${{ inputs.cache_bust }},ignore-error=true
       - name: Build runtime image
         id: runtime
         uses: docker/build-push-action@v6

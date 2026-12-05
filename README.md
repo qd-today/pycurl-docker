@@ -3,7 +3,8 @@
 
 
 pycurl 的 musllinux wheel 分发，另附装好的可运行镜像。两条线：`latest` 用自编 curl + OpenSSL，
-`ja3-latest` 用 curl-impersonate + BoringSSL，提供浏览器 TLS 指纹。
+`ja3-latest` 用 curl-impersonate + BoringSSL，提供浏览器 TLS 指纹。wheelhouse 同时分发
+`cryptography`（Rust 源码编译），供 MySQL 的 caching_sha2_password 认证使用。
 
 - Docker Hub：<https://hub.docker.com/r/a76yyyy/pycurl>
 - 源码：[qd-today/pycurl-docker](https://github.com/qd-today/pycurl-docker)
@@ -60,8 +61,9 @@ RUN --mount=type=bind,from=a76yyyy/pycurl:wheelhouse,source=/wheels,target=/w1 \
 | TLS 库 | OpenSSL 3.5.9（Alpine 包，随 wheel 打进镜像） | BoringSSL（随 curl-impersonate 静态链接） |
 | HTTP/3 后端 | ngtcp2 1.25.0 + nghttp3 1.18.0（自编） | ngtcp2 + BoringSSL |
 | pycurl | 7.49.0 | 7.49.0 + `patches/pycurl-impersonate.patch`（`pycurl.IMPERSONATE`） |
-| 系统包 | `python3`、`ca-certificates`、`tzdata` | 同左 |
-| C 依赖位置 | `site-packages/pycurl.libs/` | 同左 |
+| cryptography | 50.0.2（Rust 源码编译，自带 OpenSSL） | 同左 |
+| 系统包 | `python3`、`ca-certificates`、`tzdata`、`libffi` | 同左 |
+| C 依赖位置 | `site-packages/{pycurl,cryptography}.libs/` | 同左 |
 
 两条线的 `import pycurl` 都只依赖解释器与 wheel 自带的库；`pycurl.libs/` 里是
 `libcurl`、`libssl`/`libcrypto`（或 `libcurl-impersonate`、`libstdc++`）、`ngtcp2`、`nghttp3`、
@@ -107,33 +109,48 @@ loong64 构建需 `--build-arg BASE_IMAGE=ghcr.io/loong64/alpine:3.24`（官方 
 wheel 的构建与镜像的组装分两步：第一步产出 wheel 与 curl 命令行，第二步用这份产物组装镜像。
 两步之间可以用不同的架构环境（CI 里 arm 系列在原生 arm64 上编，组装统一在 x86_64）。
 
+三个组件各有各的 Dockerfile，谁都不认识对方：cryptography 只编自己的 wheel，pycurl 只编
+pycurl，最后由 `dockerfiles/wheelhouse` 把两份产物合并成 wheelhouse：
+
 ```bash
-# ① 编译产物：/wheels 与 /opt/curl-cli
+# ① cryptography 的 wheel（main 与 ja3 共用，只编一次）
 docker buildx build --platform linux/arm64 --target artifacts \
+    -f dockerfiles/cryptography/Dockerfile \
+    --output type=local,dest=./dist-crypto .
+
+# ② pycurl 的 wheel 与 /opt/curl-cli
+docker buildx build --platform linux/arm64 --target artifacts \
+    -f dockerfiles/pycurl/Dockerfile \
     --output type=local,dest=./dist .
 
-# ② 可运行镜像
+# ③ wheelhouse：合并两份产物、重算索引与校验和（供上层 COPY --from / bind mount）
+docker buildx build --platform linux/arm64 --target wheelhouse \
+    -f dockerfiles/wheelhouse/Dockerfile \
+    --build-context pycurlwheels=./dist \
+    --build-context cryptowheels=./dist-crypto -t pycurl:wheelhouse .
+
+# ④ 可运行镜像（只装 pycurl，不需要 cryptography）
 docker buildx build --platform linux/arm64 --target runtime \
+    -f dockerfiles/pycurl/Dockerfile \
     --build-context wheelsrc=./dist -t pycurl:latest .
 
-# ③ wheelhouse 镜像（供上层 COPY --from / bind mount）
-docker buildx build --platform linux/arm64 --target wheel-from-artifacts \
-    --build-context wheelsrc=./dist -t pycurl:wheelhouse .
-
-# 指纹伪装那条线把 -f Dockerfile.ja3 加上，三步相同
+# 指纹伪装那条线把 pycurl 的文件名换成 dockerfiles/pycurl/Dockerfile.ja3，其余相同
 ```
 
 `--target runtime` 不传 `--build-context wheelsrc` 会失败：镜像里必须有 pycurl，宁可报错也不要
-静默产出一个没有它的基座。
+静默产出一个没有它的基座。③缺任何一个上下文同样会失败——wheelhouse 缺 cryptography 时不报错，
+问题会推迟到 QD 连 MySQL 8 才暴露。
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `ALPINE_VERSION` | `3.24` | 决定 Python 版本与 wheel 的 `cpXX` tag |
 | `BASE_IMAGE` | `alpine:${ALPINE_VERSION}` | loong64 传 `ghcr.io/loong64/alpine:3.24` |
 | `PYCURL_VERSION` | `7.49.0` | 与 wheel 名、`SHA256SUMS` 一致 |
-| `CURL_VERSION` | `8.23.0` | 仅 `Dockerfile` |
-| `NGTCP2_VERSION` / `NGHTTP3_VERSION` | `1.25.0` / `1.18.0` | 仅 `Dockerfile` |
-| `CURL_IMPERSONATE_TAG` | `v2.3.2` | 仅 `Dockerfile.ja3`；上游正式 release tag，构建日志会打出解析出的 commit |
+| `CRYPTOGRAPHY_VERSION` | `50.0.2` | 两条线共用；Rust 源码编译，随 wheelhouse 分发 |
+| `MATURIN_VERSION` | `1.14.1` | 仅 `dockerfiles/cryptography/Dockerfile`；cryptography 的下限要求 |
+| `CURL_VERSION` | `8.23.0` | 仅 `dockerfiles/pycurl/Dockerfile` |
+| `NGTCP2_VERSION` / `NGHTTP3_VERSION` | `1.25.0` / `1.18.0` | 仅 `dockerfiles/pycurl/Dockerfile` |
+| `CURL_IMPERSONATE_TAG` | `v2.3.2` | 仅 `dockerfiles/pycurl/Dockerfile.ja3`；上游正式 release tag，构建日志会打出解析出的 commit |
 | `AUDITWHEEL_VERSION` | `6.8.2` | 依赖收集与打标 |
 | `APK_MIRROR` | 空 | 本地加速用，如 `https://mirrors.tuna.tsinghua.edu.cn` |
 | `PIP_MIRROR` | 空 | 安装 auditwheel / 取 pycurl sdist 用；空 = 官方 PyPI |
@@ -147,6 +164,7 @@ docker buildx build --platform linux/arm64 --target wheel-from-artifacts \
 ```
 /wheels/
   pycurl-<ver>-cpXXX-cpXXX-musllinux_1_2_<arch>.whl
+  cryptography-<ver>-cpXXX-abi3-musllinux_1_2_<arch>.whl
   SHA256SUMS
   system-packages.txt
   simple/
@@ -154,13 +172,15 @@ docker buildx build --platform linux/arm64 --target wheel-from-artifacts \
     pycurl/index.html        # href="../../<wheel>#sha256=<hex>"
 ```
 
-`system-packages.txt` 是需要 `apk add` 的运行时包，一行一个：
+`system-packages.txt` 是需要 `apk add` 的运行时包，一行一个。它被 `apk add $(cat ...)` 直接展开，
+所以**不能写注释**——`apk` 会把注释里的每个词当成包名，构建在 `no such package` 处失败：
 
 | 包 | 为什么在清单里 |
 |---|---|
 | `python3` | 解释器本身；它的依赖 `zlib` 提供 `libz.so.1`，这是 wheel 里唯一没有被 `auditwheel` 收走的动态库 |
 | `ca-certificates` | TLS 信任链（`/etc/ssl/certs/ca-certificates.crt`）。基础镜像自带 `ca-certificates-bundle`，显式列出以免换到更瘦的基座后静默失去证书校验 |
 | `tzdata` | Python 的 `zoneinfo` 需要系统时区库；pycurl 本身不用，但本镜像作为上层基座，缺了会让 `ZoneInfo("Asia/Shanghai")` 直接失败 |
+| `libffi` | `cffi` 的 `_cffi_backend` 动态链接它；`cryptography` 本身已由 `auditwheel` 收进 `.libs/`，不依赖系统 OpenSSL |
 
 判定依据是 wheel 里 ELF 的 `DT_NEEDED` 闭包：除 musl 的 `libc` 与 `libz.so.1` 外全部被
 `auditwheel` 收进 `pycurl.libs/`（可以用 `unzip -l pycurl-*.whl | grep libs/` 核对）。

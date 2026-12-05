@@ -94,7 +94,8 @@ def report(wheel: Path) -> None:
     print(f"\n产物: {wheel.name}")
     print(f"大小: {wheel.stat().st_size / 1024 / 1024:.1f} MiB")
     libs = sorted(bundled_libs(wheel), key=lambda e: -e[1])
-    print(f"pycurl.libs/ 库数量: {len(libs)}")
+    dist = wheel.name.split("-")[0]
+    print(f"{dist}.libs/ 库数量: {len(libs)}")
     for name, size in libs:
         print(f"  {name:48s} {size / 1024 / 1024:8.2f} MiB")
 

@@ -87,6 +87,38 @@ wheel_matrix = [
     for p in plats
 ]
 
+# runtime 矩阵多带一个 wheelhouse_file：合并两份 wheel、生成索引与合规产物的是独立的
+# Dockerfile，它的输入是 pycurl 与 cryptography 各自的 artifacts，与线路无关。
+# cryptography 与 pycurl 各自一个 job，并行跑在两个 runner 上：既不会抢同一批 CPU，
+# 也没有先后等待。两者的产物由组装 job（build）同时取用并合并。
+# 矩阵不带 line 维度——cryptography 的产物与线路无关，缓存 scope 也只按架构算。
+def crypto_runner(platform: str) -> str:
+    """cryptography 的 wheel 任务用哪个 runner。
+
+    arm/v6 固定用 x86_64：在原生 arm64 runner 上，`cargo fetch` 反复停在
+    Updating crates.io index（最久五小时被 job 上限取消），同一份 Dockerfile、
+    同一天换到 x86_64 后一次通过，整条链路（含 QEMU 模拟 armv6 的编译）约 33 分钟。
+    这是 runner 到 crates.io 的链路问题，容器内重试救不了——同一容器的网络路径不变。
+
+    其余平台仍用最快的 runner：它们的 egress 未出现该问题，原生编译也快得多。
+    """
+    if platform == "linux/arm/v6":
+        return "ubuntu-latest"
+    return wheel_runner(platform)
+
+
+crypto_matrix = [
+    {
+        "platform": p,
+        "arch": arch_of(p),
+        "runner": crypto_runner(p),
+        "base_image": base_of(p),
+        "file": os.environ.get("CRYPTO_DOCKERFILE")
+        or "dockerfiles/cryptography/Dockerfile",
+    }
+    for p in plats
+]
+
 runtime_matrix = [
     {
         "platform": p,
@@ -94,6 +126,8 @@ runtime_matrix = [
         "runner": RUNTIME_RUNNER,
         "base_image": base_of(p),
         "file": os.environ["DOCKERFILE"],
+        "wheelhouse_file": os.environ.get("WHEELHOUSE_DOCKERFILE")
+        or "dockerfiles/wheelhouse/Dockerfile",
     }
     for p in plats
 ]
@@ -112,6 +146,7 @@ smoke = [
 ]
 
 print("wheel_matrix=" + json.dumps({"include": wheel_matrix}))
+print("crypto_matrix=" + json.dumps({"include": crypto_matrix}))
 print("runtime_matrix=" + json.dumps({"include": runtime_matrix}))
 print("smoke_matrix=" + json.dumps({"include": smoke}))
 print("expected=" + ",".join(sorted(plats)))

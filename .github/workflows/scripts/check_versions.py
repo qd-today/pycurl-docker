@@ -24,6 +24,7 @@ from pathlib import Path
 # README 里的组件名 → Dockerfile 的 ARG 名
 COMPONENT_ARGS = {
     "pycurl": "PYCURL_VERSION",
+    "cryptography": "CRYPTOGRAPHY_VERSION",
     "curl": "CURL_VERSION",
     "ngtcp2": "NGTCP2_VERSION",
     "nghttp3": "NGHTTP3_VERSION",
@@ -39,9 +40,14 @@ ARG_RE = re.compile(r"^ARG ([A-Z0-9_]*VERSION)=(\S*)", re.M)
 
 
 def dockerfile_args(repo: Path) -> dict[str, str]:
-    """取所有 Dockerfile 里的 ARG 默认值；同名 ARG 取值不一致直接报错。"""
+    """取所有 Dockerfile 里的 ARG 默认值；同名 ARG 取值不一致直接报错。
+
+    Dockerfile 现在按组件分目录存放（dockerfiles/<组件>/Dockerfile*），根目录不再有
+    Dockerfile，所以两处都要扫：根目录的旧约定保留，避免以后又搬回来时静默漏检。
+    """
     args: dict[str, str] = {}
-    for df in sorted(repo.glob("Dockerfile*")):
+    files = sorted(repo.glob("Dockerfile*")) + sorted(repo.glob("dockerfiles/**/Dockerfile*"))
+    for df in files:
         for name, value in ARG_RE.findall(df.read_text(encoding="utf-8")):
             value = value.strip("\"'")
             if name in args and args[name] != value:

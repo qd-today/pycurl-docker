@@ -2,10 +2,12 @@
 #
 # pycurl（含 IMPERSONATE）：curl-impersonate superbuild + BoringSSL
 #
-# 三个出口与 Dockerfile 同构：
-#   build   编译 curl-impersonate / BoringSSL 与打补丁的 pycurl，产出 /wheels
-#   wheel   FROM scratch，只有 /wheels
-#   runtime 只从 wheelhouse 装 pycurl
+# 出口与 Dockerfile 同构：
+#   build     编译 curl-impersonate / BoringSSL 与打补丁的 pycurl，产出 /wheels 与 curl 命令行
+#   artifacts FROM scratch 导出产物（两段式构建的接缝）
+#   runtime   只从产物装 pycurl
+#
+# 合并与索引同样不在这里，见 dockerfiles/wheelhouse。
 #
 # 这条线同时供给 ja3-latest 与 ja3-lite-latest 两个 tag（同一个 manifest）。
 #
@@ -172,13 +174,6 @@ RUN set -eux; \
     python3 -c "import pycurl; assert pycurl.version_info()[4] & pycurl.CURL_VERSION_HTTP3"
 
 ########################################################################
-# wheelhouse 出口
-########################################################################
-FROM scratch AS wheel
-
-COPY --from=build /wheels/ /wheels/
-
-########################################################################
 # 编译产物（两段式构建的第一段导出物）
 #
 # 除 wheel 外还带上 curl 命令行二进制：runtime 阶段要用它，不然 runtime 只能回头
@@ -195,13 +190,6 @@ COPY --from=build /opt/curl-cli/ /opt/curl-cli/
 # 外部产物注入点（--build-context wheelsrc=<dist>）
 ########################################################################
 FROM scratch AS wheelsrc
-
-########################################################################
-# 从产物构造 wheelhouse 镜像（两段式的第二段，不需要重新编译）
-########################################################################
-FROM scratch AS wheel-from-artifacts
-
-COPY --from=wheelsrc /wheels /wheels
 
 ########################################################################
 # 运行时出口
