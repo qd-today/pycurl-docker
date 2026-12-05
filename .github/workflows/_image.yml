@@ -4,19 +4,22 @@ name: _Image (reusable)
 # 产出 **wheelhouse 镜像** 与 **runtime 镜像**，逐平台冒烟，全绿且平台集合完整才分别合并
 # 两套 manifest 发布。
 #
-# Dockerfile 的两个出口 stage：
-#   * `--target wheel`   → `FROM scratch` + `/wheels`（pycurl wheel、SHA256SUMS、
-#                          system-packages.txt、PEP 503 索引）。镜像本身就是 wheel 的载体：
-#                          按 digest 推送，使用者 `docker build --mount=from=<tag>` 即可取用。
-#   * `--target runtime` → `alpine` + Python 3.14 + 已装好的 pycurl（里面**没有** /wheels）。
+# 三类 Dockerfile，各自只认识自己的输入：
+#   * dockerfiles/cryptography → `--target artifacts`：只产 cryptography 的 wheel
+#   * dockerfiles/pycurl       → `--target artifacts`（pycurl wheel + curl 命令行）
+#                                `--target runtime`（alpine + Python + 已装好的 pycurl）
+#   * dockerfiles/wheelhouse   → `--target wheelhouse`：合并两份产物、生成索引与合规文书，
+#                                按 digest 推送，使用者 `docker build --mount=from=<tag>` 取用
 #
-# 阶段划分（与 onnxruntime-docker 一致的四段解耦）：
-#   1) plan   ：算出构建分组、冒烟矩阵、平台全集与「是否全量」，下游只吃 outputs
-#   2) build  ：每个架构组一个 job，一次编译两个出口（build 阶段共享，不重复编译）；
-#               发布模式两个出口各自 push-by-digest（不产任何中间 tag）
-#   3) smoke  ：每个平台一个 job，**直接跑 runtime 镜像**，验的是使用者拿到的那个镜像本身
-#   4) publish：全部构建 + 全部冒烟通过、且平台集合完整，才合并 manifest；同一条线的
-#               滚动 tag 与 lite 别名用一次 imagetools create 挂到同一个 manifest 上
+# 阶段划分（五段，组件之间只通过产物耦合）：
+#   1) plan        ：算出三个矩阵（cryptography / pycurl / 组装）、平台全集与「是否全量」
+#   2) build-crypto：每平台一个 job，只编 cryptography 的 wheel，产出 crypto-<arch>
+#   3) build-wheel ：每平台一个 job，只编 pycurl 与 curl 命令行，产出 artifacts-<arch>
+#                    2 与 3 并行，互不依赖；两者都不含对方的代码
+#   4) build       ：每平台一个 job，合并上面两份产物 → wheelhouse 镜像 + runtime 镜像，
+#                    各自 push-by-digest（不产任何中间 tag）
+#   5) smoke/publish：直接跑 runtime 镜像；全绿且平台集合完整才合并 manifest，滚动 tag 与
+#                    lite 别名用一次 imagetools create 挂到同一个 manifest 上
 on:
   workflow_call:
     inputs:
@@ -347,19 +350,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Guard - dockerfile exposes both exits
-        # 双出口流水线要求 Dockerfile 同时有 `wheel` 与 `runtime` stage，缺一个时 buildx
+        # 流水线要求 Dockerfile 同时有 `artifacts` 与 `runtime` stage，缺一个时 buildx
         # 只会报 "target stage ... could not be found"，看不懂；这里提前给出明确错误
         env:
           DOCKERFILE: ${{ matrix.file }}
         run: |
           set -euo pipefail
-          for stage in wheel runtime; do
+          for stage in artifacts runtime; do
             if ! grep -qE "^FROM[[:space:]].*[[:space:]]AS[[:space:]]+${stage}[[:space:]]*$" "$DOCKERFILE"; then
-              echo "::error::${DOCKERFILE} 没有 \`AS ${stage}\` 出口 stage，双出口流水线无法构建。"
+              echo "::error::${DOCKERFILE} 没有 \`AS ${stage}\` 出口 stage，流水线无法构建。"
               exit 1
             fi
           done
-          echo "出口 stage 齐全（wheel + runtime）"
+          echo "出口 stage 齐全（artifacts + runtime）"
       - name: Compose build args
         id: args
         # 只在非空时传 PYCURL_VERSION：直接传空串会把 Dockerfile 里的默认值覆盖成空，
@@ -382,11 +385,10 @@ jobs:
             [ -z "$CV" ] || echo "CURL_VERSION=$CV"
             [ -z "$N2" ] || echo "NGTCP2_VERSION=$N2"
             [ -z "$N3" ] || echo "NGHTTP3_VERSION=$N3"
-            [ -z "$CR" ] || echo "CRYPTOGRAPHY_VERSION=$CR"
             [ -z "$BASE_IMAGE" ] || echo "BASE_IMAGE=$BASE_IMAGE"
             echo "__BUILD_ARGS__"
           } >> "$GITHUB_OUTPUT"
-          echo "构建参数：PYCURL_VERSION=${V:-<默认>} CRYPTOGRAPHY_VERSION=${CR:-<默认>} CURL_VERSION=${CV:-<默认>} NGTCP2_VERSION=${N2:-<默认>} NGHTTP3_VERSION=${N3:-<默认>} ALPINE_VERSION=${A:-<默认>} BASE_IMAGE=${BASE_IMAGE:-<默认>}"
+          echo "构建参数：PYCURL_VERSION=${V:-<默认>} CURL_VERSION=${CV:-<默认>} NGTCP2_VERSION=${N2:-<默认>} NGHTTP3_VERSION=${N3:-<默认>} ALPINE_VERSION=${A:-<默认>} BASE_IMAGE=${BASE_IMAGE:-<默认>}"
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
       - name: Set up Docker Buildx
@@ -483,19 +485,19 @@ jobs:
           name: crypto-${{ matrix.arch }}
           path: ./dist-crypto
       - name: Guard - dockerfile exposes both exits
-        # 双出口流水线要求 Dockerfile 同时有 `wheel` 与 `runtime` stage，缺一个时 buildx
+        # 流水线要求 Dockerfile 同时有 `artifacts` 与 `runtime` stage，缺一个时 buildx
         # 只会报 "target stage ... could not be found"，看不懂；这里提前给出明确错误
         env:
           DOCKERFILE: ${{ matrix.file }}
         run: |
           set -euo pipefail
-          for stage in wheel runtime; do
+          for stage in artifacts runtime; do
             if ! grep -qE "^FROM[[:space:]].*[[:space:]]AS[[:space:]]+${stage}[[:space:]]*$" "$DOCKERFILE"; then
-              echo "::error::${DOCKERFILE} 没有 \`AS ${stage}\` 出口 stage，双出口流水线无法构建。"
+              echo "::error::${DOCKERFILE} 没有 \`AS ${stage}\` 出口 stage，流水线无法构建。"
               exit 1
             fi
           done
-          echo "出口 stage 齐全（wheel + runtime）"
+          echo "出口 stage 齐全（artifacts + runtime）"
       - name: Login to Docker Hub
         if: env.PUBLISH == 'true'
         uses: docker/login-action@v3
@@ -531,7 +533,6 @@ jobs:
             [ -z "$CV" ] || echo "CURL_VERSION=$CV"
             [ -z "$N2" ] || echo "NGTCP2_VERSION=$N2"
             [ -z "$N3" ] || echo "NGHTTP3_VERSION=$N3"
-            [ -z "$CR" ] || echo "CRYPTOGRAPHY_VERSION=$CR"
             [ -z "$BASE_IMAGE" ] || echo "BASE_IMAGE=$BASE_IMAGE"
             echo "__BUILD_ARGS__"
             # wheelhouse 只认 ALPINE_VERSION / CRYPTOGRAPHY_VERSION / BASE_IMAGE，

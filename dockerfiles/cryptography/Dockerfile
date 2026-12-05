@@ -99,8 +99,8 @@ RUN apk add --no-cache \
         rust cargo patchelf
 
 COPY patches /patches
-COPY src/pack_wheel.py src/compliance.py /usr/local/bin/
-COPY src/licenses /usr/local/share/qdpack/licenses
+# 只需要 pack_wheel.py：这一层产 wheel，合规文书由 wheelhouse 那一层生成
+COPY src/pack_wheel.py /usr/local/bin/
 COPY --from=maturin-build /maturin /maturin
 
 # 与 pycurl 的 Dockerfile 同一条 armv6 补丁逻辑：官方 auditwheel 6.8.2 的
@@ -143,10 +143,6 @@ RUN set -eux; \
 # crates.io index 上停滞到超时；同一环境下不设这些变量时 3 秒就取完了全部依赖。
 # 说明问题在链路的间歇性，不在客户端参数——外层 timeout 才能把停转换成可重试的失败。
 RUN set -eux; \
-    if [ -n "${PIP_MIRROR}" ]; then \
-        pip_args="-i ${PIP_MIRROR}"; \
-        export PIP_INDEX_URL="${PIP_MIRROR}"; \
-    else pip_args=""; fi; \
     if [ "${TARGETVARIANT}" = "v6" ]; then \
         export _PYTHON_HOST_PLATFORM=linux-armv6l; \
         export AUDITWHEEL_ARCH=armv6l; \
