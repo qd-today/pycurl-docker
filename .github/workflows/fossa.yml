@@ -1,0 +1,119 @@
+name: FOSSA
+
+# 定时重扫已发布产物，补上「构建即扫描」留下的空窗。
+#
+# 为什么需要这个工作流：本仓的 FOSSA 上传挂在 _image.yml 的构建步骤里，只有 tag 推送
+# 或手动 dispatch 才会执行。仓库长期不发版就不会再扫一次，而 CVE 库与许可证元数据是
+# 随时间变化的——不重扫，新披露的漏洞不会出现在面板上，扫描时间也停在最后一次构建。
+#
+# 这里只做 analyze：拉取已发布的 wheelhouse 镜像、从 /wheels 取出构建期实测的
+# fossa-deps.yml，交给 upload-fossa.sh 上报。不构建、不发布、不改任何镜像。
+#
+# 两条构建线（main / ja3）的 wheel 集合不同，FOSSA 上也是两个 branch，必须各扫各的：
+# 共用一个 branch 会互相顶掉 latest，而 ignore 是按 source locator 粘的，覆盖不了。
+on:
+  schedule:
+    # 每日 03:47 UTC（北京时间 11:47），与另外两个镜像仓错开
+    - cron: '47 3 * * *'
+  workflow_dispatch:
+    inputs:
+      wheelhouse_tag:
+        description: '要扫描的 wheelhouse tag（两条线通用，ja3 线请带 ja3- 前缀）；留空 = 按最近 tag 推导'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+# FOSSA 的 issue 视图按最后上传的 revision 决定，同一时间只跑一份，避免互相顶掉 latest
+concurrency:
+  group: fossa-scheduled
+  cancel-in-progress: true
+
+env:
+  IMAGE: docker.io/a76yyyy/pycurl
+  FOSSA_MODE: analyze
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - line: main
+            project: pycurl-docker
+            version_tag_suffix: ''
+            rolling_tag: wheelhouse
+          - line: ja3
+            project: pycurl-docker
+            version_tag_suffix: '-ja3'
+            rolling_tag: ja3-wheelhouse
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # git describe 需要 tag，浅克隆取不到
+          fetch-depth: 0
+
+      - name: Resolve wheelhouse tag
+        id: wh
+        env:
+          INPUT_TAG: ${{ inputs.wheelhouse_tag }}
+          VERSION_TAG_SUFFIX: ${{ matrix.version_tag_suffix }}
+          ROLLING_TAG: ${{ matrix.rolling_tag }}
+        run: |
+          set -euo pipefail
+          ver=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          tag="${INPUT_TAG:-}"
+          if [ -z "$tag" ] && [ -n "$ver" ] \
+             && docker manifest inspect "${IMAGE}:${ver}${VERSION_TAG_SUFFIX}-wheelhouse" >/dev/null 2>&1; then
+            tag="${ver}${VERSION_TAG_SUFFIX}-wheelhouse"
+          fi
+          # 推导不出、或推导出的 tag 已被清理（例如只保留了滚动 tag）时退到滚动 tag
+          tag="${tag:-${ROLLING_TAG}}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          # revision 与 tag 推送时的命名对齐：main 线 <ref>，ja3 线 <ref>-ja3
+          echo "revision=${ver:-scheduled}${VERSION_TAG_SUFFIX}" >> "$GITHUB_OUTPUT"
+          echo "扫描 ${IMAGE}:${tag}（line=${{ matrix.line }}）"
+
+      - name: Install fossa-cli
+        run: |
+          set -euo pipefail
+          curl -sSL -H 'Cache-Control: no-cache' \
+            https://raw.githubusercontent.com/fossas/fossa-cli/master/install-latest.sh | bash
+          # 安装脚本在 runner 上装到 /usr/local/bin，非 runner 环境可能装到 ~/.local/bin
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fossa --version || true
+
+      - name: Export /wheels from published image
+        env:
+          WH_TAG: ${{ steps.wh.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ref="${IMAGE}:${WH_TAG}"
+          # 许可证义务与架构无关（apk 集合相同，只有 locator 的 arch 字段不同），
+          # 固定取 amd64，与 _image.yml 里只让 linux/amd64 上传的口径一致
+          docker pull -q --platform linux/amd64 "$ref"
+          # wheelhouse 是 FROM scratch，指定一个占位命令才能 create；不会被执行
+          docker create --name "wh-${{ matrix.line }}" "$ref" sh >/dev/null
+          mkdir -p dist
+          docker cp "wh-${{ matrix.line }}:/wheels" dist/wheels
+          docker rm -f "wh-${{ matrix.line }}" >/dev/null
+          ls -l dist/wheels
+          if [ ! -f dist/wheels/fossa-deps.yml ]; then
+            echo "::error::${ref} 里没有 /wheels/fossa-deps.yml，合规产物缺失，无法上报"
+            exit 1
+          fi
+
+      - name: Report to FOSSA
+        env:
+          FOSSA_API_KEY: ${{ secrets.FOSSA_API_KEY }}
+          FOSSA_PROJECT: ${{ matrix.project }}
+          # 与 _image.yml 同口径：主线走 main、ja3 线走 ja3，两条线各占一个 branch
+          FOSSA_BRANCH: ${{ matrix.line }}
+          FOSSA_REVISION: ${{ steps.wh.outputs.revision }}
+          WHEELHOUSE: dist/wheels
+        # 与构建时同一份上传逻辑：缺 secret 自行跳过，上传失败只告警不阻断
+        run: sh .github/workflows/scripts/upload-fossa.sh
