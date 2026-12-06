@@ -30,8 +30,8 @@ ARG PYCURL_VERSION=7.49.0
 # 无需已废弃的 quictls fork。Alpine 3.24 的 openssl 已是 3.5.9（与本文件旧版自编版本同号），
 # 直接用发行版包：省一次全量编译，CA 路径也天然是 /etc/ssl
 ARG CURL_VERSION=8.23.0
-ARG NGTCP2_VERSION=1.25.0
-ARG NGHTTP3_VERSION=1.18.0
+ARG NGTCP2_VERSION=1.26.0
+ARG NGHTTP3_VERSION=1.19.0
 ARG AUDITWHEEL_VERSION=6.8.2
 # 自动平台参数要在每个 stage 内重新声明才能用于 RUN
 ARG TARGETVARIANT

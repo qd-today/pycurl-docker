@@ -23,13 +23,13 @@ ARG ALPINE_VERSION=3.24
 ARG BASE_IMAGE=alpine:${ALPINE_VERSION}
 # 版本与 pycurl 的 Dockerfile 必须一致：check_versions.py 会比对所有 Dockerfile 里
 # 同名 ARG 的默认值
-ARG CRYPTOGRAPHY_VERSION=50.0.2
-ARG MATURIN_VERSION=1.14.1
+ARG CRYPTOGRAPHY_VERSION=51.0.1
+ARG MATURIN_VERSION=1.16.0
 
 ########################################################################
 # maturin：cryptography 的构建后端，先独立成 stage
 #
-# cryptography 50 要求 maturin>=1.14.1，而 Alpine 3.24 的 py3-maturin 只有 1.11.5，
+# cryptography 51 的构建后端要求 maturin>=1.14.1,<2，而 Alpine 3.24 的 py3-maturin 只有 1.11.5，
 # 所以必须从 PyPI 取。多数架构有 musllinux wheel，几秒装完；s390x / loong64 没有，
 # 只能从 sdist 现编（s390x 实测 98 分钟）。
 #
@@ -41,7 +41,7 @@ FROM ${BASE_IMAGE} AS maturin-build
 
 ARG APK_MIRROR=""
 ARG PIP_MIRROR=""
-ARG MATURIN_VERSION=1.14.1
+ARG MATURIN_VERSION=1.16.0
 ARG TARGETVARIANT
 
 RUN if [ -n "${APK_MIRROR}" ]; then \
@@ -83,8 +83,8 @@ FROM ${BASE_IMAGE} AS crypto-build
 
 ARG APK_MIRROR=""
 ARG PIP_MIRROR=""
-ARG CRYPTOGRAPHY_VERSION=50.0.2
-ARG MATURIN_VERSION=1.14.1
+ARG CRYPTOGRAPHY_VERSION=51.0.1
+ARG MATURIN_VERSION=1.16.0
 ARG AUDITWHEEL_VERSION=6.8.2
 ARG TARGETVARIANT
 

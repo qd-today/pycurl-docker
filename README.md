@@ -59,9 +59,9 @@ RUN --mount=type=bind,from=a76yyyy/pycurl:wheelhouse,source=/wheels,target=/w1 \
 | Python | 3.14 | 3.14 |
 | curl | 8.23.0（自编） | curl-impersonate（固定 commit，基于 curl 8.23.0） |
 | TLS 库 | OpenSSL 3.5.9（Alpine 包，随 wheel 打进镜像） | BoringSSL（随 curl-impersonate 静态链接） |
-| HTTP/3 后端 | ngtcp2 1.25.0 + nghttp3 1.18.0（自编） | ngtcp2 + BoringSSL |
+| HTTP/3 后端 | ngtcp2 1.26.0 + nghttp3 1.19.0（自编） | ngtcp2 + BoringSSL |
 | pycurl | 7.49.0 | 7.49.0 + `patches/pycurl-impersonate.patch`（`pycurl.IMPERSONATE`） |
-| cryptography | 50.0.2（Rust 源码编译，自带 OpenSSL） | 同左 |
+| cryptography | 51.0.1（Rust 源码编译，自带 OpenSSL） | 同左 |
 | 系统包 | `python3`、`ca-certificates`、`tzdata`、`libffi` | 同左 |
 | C 依赖位置 | `site-packages/{pycurl,cryptography}.libs/` | 同左 |
 
@@ -146,10 +146,10 @@ docker buildx build --platform linux/arm64 --target runtime \
 | `ALPINE_VERSION` | `3.24` | 决定 Python 版本与 wheel 的 `cpXX` tag |
 | `BASE_IMAGE` | `alpine:${ALPINE_VERSION}` | loong64 传 `ghcr.io/loong64/alpine:3.24` |
 | `PYCURL_VERSION` | `7.49.0` | 与 wheel 名、`SHA256SUMS` 一致 |
-| `CRYPTOGRAPHY_VERSION` | `50.0.2` | 两条线共用；Rust 源码编译，随 wheelhouse 分发 |
-| `MATURIN_VERSION` | `1.14.1` | 仅 `dockerfiles/cryptography/Dockerfile`；cryptography 的下限要求 |
+| `CRYPTOGRAPHY_VERSION` | `51.0.1` | 两条线共用；Rust 源码编译，随 wheelhouse 分发 |
+| `MATURIN_VERSION` | `1.16.0` | 仅 `dockerfiles/cryptography/Dockerfile`；cryptography 的下限要求 |
 | `CURL_VERSION` | `8.23.0` | 仅 `dockerfiles/pycurl/Dockerfile` |
-| `NGTCP2_VERSION` / `NGHTTP3_VERSION` | `1.25.0` / `1.18.0` | 仅 `dockerfiles/pycurl/Dockerfile` |
+| `NGTCP2_VERSION` / `NGHTTP3_VERSION` | `1.26.0` / `1.19.0` | 仅 `dockerfiles/pycurl/Dockerfile` |
 | `CURL_IMPERSONATE_TAG` | `v2.3.2` | 仅 `dockerfiles/pycurl/Dockerfile.ja3`；上游正式 release tag，构建日志会打出解析出的 commit |
 | `AUDITWHEEL_VERSION` | `6.8.2` | 依赖收集与打标 |
 | `APK_MIRROR` | 空 | 本地加速用，如 `https://mirrors.tuna.tsinghua.edu.cn` |
@@ -236,8 +236,8 @@ c.perform()
 |---|---|---|
 | `pycurl_version` | pycurl 版本（从 PyPI sdist 自编） | 7.49.0 |
 | `curl_version` | curl 源码版本（自编 libcurl） | 8.23.0 |
-| `ngtcp2_version` | ngtcp2 源码版本（HTTP/2 over QUIC） | 1.25.0 |
-| `nghttp3_version` | nghttp3 源码版本（HTTP/3） | 1.18.0 |
+| `ngtcp2_version` | ngtcp2 源码版本（HTTP/2 over QUIC） | 1.26.0 |
+| `nghttp3_version` | nghttp3 源码版本（HTTP/3） | 1.19.0 |
 | `alpine_version` | alpine 版本，决定 Python 小版本与 wheel 的 cpXX tag | 3.24 |
 
 `curl-impersonate` 固定到 commit，不随版本参数变化。

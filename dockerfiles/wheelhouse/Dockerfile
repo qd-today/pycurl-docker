@@ -18,7 +18,7 @@ ARG ALPINE_VERSION=3.24
 # loong64 没有官方 alpine 镜像，构建时传 --build-arg BASE_IMAGE=ghcr.io/loong64/alpine:3.24
 ARG BASE_IMAGE=alpine:${ALPINE_VERSION}
 # 只用于往 component-versions 里写一行；版本号真源头在 dockerfiles/cryptography
-ARG CRYPTOGRAPHY_VERSION=50.0.2
+ARG CRYPTOGRAPHY_VERSION=51.0.1
 
 ########################################################################
 # 两个输入的空占位 stage
@@ -38,7 +38,7 @@ FROM scratch AS cryptowheels
 ########################################################################
 FROM ${BASE_IMAGE} AS assemble
 
-ARG CRYPTOGRAPHY_VERSION=50.0.2
+ARG CRYPTOGRAPHY_VERSION=51.0.1
 
 # 只装解释器：pack_wheel.py 在这里只做索引与合规，不再碰 auditwheel / patchelf
 RUN apk add --no-cache python3
