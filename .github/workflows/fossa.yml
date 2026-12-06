@@ -11,6 +11,8 @@ name: FOSSA
 #
 # 两条构建线（main / ja3）的 wheel 集合不同，FOSSA 上也是两个 branch，必须各扫各的：
 # 共用一个 branch 会互相顶掉 latest，而 ignore 是按 source locator 粘的，覆盖不了。
+#
+# revision 由「最近 tag + 扫描日期」组成：固定 revision 会被 FOSSA 去重而不重扫。
 on:
   schedule:
     # 每日 03:47 UTC（北京时间 11:47），与另外两个镜像仓错开
@@ -73,10 +75,13 @@ jobs:
           fi
           # 推导不出、或推导出的 tag 已被清理（例如只保留了滚动 tag）时退到滚动 tag
           tag="${tag:-${ROLLING_TAG}}"
+          # revision 每次不同才能触发真实分析：FOSSA 会跳过已知 revision 的重扫，
+          # 而 CLI 上传的 custom+ 项目没有「Rebuild」入口。命名沿用构建线的后缀，
+          # 再加扫描日期，保证两条线各自生成新 revision。
+          rev="${ver:-unknown}${VERSION_TAG_SUFFIX}-scan-$(date -u +%Y%m%d)"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          # revision 与 tag 推送时的命名对齐：main 线 <ref>，ja3 线 <ref>-ja3
-          echo "revision=${ver:-scheduled}${VERSION_TAG_SUFFIX}" >> "$GITHUB_OUTPUT"
-          echo "扫描 ${IMAGE}:${tag}（line=${{ matrix.line }}）"
+          echo "revision=$rev" >> "$GITHUB_OUTPUT"
+          echo "扫描 ${IMAGE}:${tag}（line=${{ matrix.line }}），revision=$rev"
 
       - name: Install fossa-cli
         run: |
