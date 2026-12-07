@@ -30,7 +30,7 @@ print(c.getinfo(pycurl.RESPONSE_CODE), len(body))
 
 ```dockerfile
 # syntax=docker/dockerfile:1.7
-FROM alpine:3.24
+FROM alpine:3.25
 RUN --mount=type=bind,from=a76yyyy/pycurl:wheelhouse,source=/wheels,target=/w1 \
     apk add --no-cache $(cat /w1/system-packages.txt) uv && \
     uv pip install --system --break-system-packages --no-cache \
@@ -55,7 +55,7 @@ RUN --mount=type=bind,from=a76yyyy/pycurl:wheelhouse,source=/wheels,target=/w1 \
 
 | 组件 | `latest` | `ja3-latest` |
 |---|---|---|
-| 基础镜像 | `alpine:3.24`；loong64 为 `ghcr.io/loong64/alpine:3.24` | `alpine:3.24` |
+| 基础镜像 | `alpine:3.25`；loong64 为 `ghcr.io/loong64/alpine:3.25` | `alpine:3.25` |
 | Python | 3.14 | 3.14 |
 | curl | 8.23.0（自编） | curl-impersonate（固定 commit，基于 curl 8.23.0） |
 | TLS 库 | OpenSSL 3.5.9（Alpine 包，随 wheel 打进镜像） | BoringSSL（随 curl-impersonate 静态链接） |
@@ -87,7 +87,7 @@ ja3 线的平台范围由 BoringSSL 决定：`include/openssl/target.h` 的官�
 aarch64 / arm / mips64 / riscv64 等，因此 ppc64le 没有对应移植、s390x 是大端、loong64 无
 loongarch 条目。
 
-loong64 构建需 `--build-arg BASE_IMAGE=ghcr.io/loong64/alpine:3.24`（官方 alpine 无此架构，CI 会自动注入）。
+loong64 构建需 `--build-arg BASE_IMAGE=ghcr.io/loong64/alpine:3.25`（官方 alpine 无此架构，CI 会自动注入）。
 
 ## 标签
 
@@ -143,8 +143,8 @@ docker buildx build --platform linux/arm64 --target runtime \
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `ALPINE_VERSION` | `3.24` | 决定 Python 版本与 wheel 的 `cpXX` tag |
-| `BASE_IMAGE` | `alpine:${ALPINE_VERSION}` | loong64 传 `ghcr.io/loong64/alpine:3.24` |
+| `ALPINE_VERSION` | `3.25` | 决定 Python 版本与 wheel 的 `cpXX` tag |
+| `BASE_IMAGE` | `alpine:${ALPINE_VERSION}` | loong64 传 `ghcr.io/loong64/alpine:3.25` |
 | `PYCURL_VERSION` | `7.49.0` | 与 wheel 名、`SHA256SUMS` 一致 |
 | `CRYPTOGRAPHY_VERSION` | `51.0.1` | 两条线共用；Rust 源码编译，随 wheelhouse 分发 |
 | `MATURIN_VERSION` | `1.16.0` | 仅 `dockerfiles/cryptography/Dockerfile`；cryptography 的下限要求 |
@@ -214,7 +214,7 @@ c.perform()
   `/opt/curl-cli`，由 `/usr/local/bin/curl` 包装脚本限定 `LD_LIBRARY_PATH` 的作用域。ja3 线的
   CLI 是 `curl-impersonate`（`curl 8.23.0-IMPERSONATE`，BoringSSL），与 pycurl 扩展同一套补丁；
   main 线的 CLI 是普通 curl（OpenSSL）。
-- wheel 的 `cp314` 与 `alpine:3.24` 的 Python 3.14 绑定；换 Python 小版本需要重新构建。
+- wheel 的 `cp314` 与 `alpine:3.25` 的 Python 3.14 绑定；换 Python 小版本需要重新构建。
 - BoringSSL 未提供 `SSL_CTX_set_ciphersuites()`，ja3 线的 `pycurl.TLS13_CIPHERS` 恒返回
   `CURLE_NOT_BUILT_IN`——TLS 1.3 套件由 impersonate target 内部配置。若不能用打过补丁的 pycurl，
   可 `curl_easy_setopt(handle, 10999, b"chrome152")`（10999 即 `CURLOPT_IMPERSONATE`）。
@@ -238,7 +238,7 @@ c.perform()
 | `curl_version` | curl 源码版本（自编 libcurl） | 8.23.0 |
 | `ngtcp2_version` | ngtcp2 源码版本（HTTP/2 over QUIC） | 1.26.0 |
 | `nghttp3_version` | nghttp3 源码版本（HTTP/3） | 1.19.0 |
-| `alpine_version` | alpine 版本，决定 Python 小版本与 wheel 的 cpXX tag | 3.24 |
+| `alpine_version` | alpine 版本，决定 Python 小版本与 wheel 的 cpXX tag | 3.25 |
 
 `curl-impersonate` 固定到 commit，不随版本参数变化。
 

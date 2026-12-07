@@ -13,8 +13,8 @@
 #
 # 镜像里不带 ddddocr / onnxruntime：OCR 由上层从各自的 wheelhouse 装。因此这条线同时供给
 # latest 与 lite-latest 两个 tag（同一个 manifest）。
-ARG ALPINE_VERSION=3.24
-# loong64 没有官方 alpine 镜像，构建时传 --build-arg BASE_IMAGE=ghcr.io/loong64/alpine:3.24
+ARG ALPINE_VERSION=3.25
+# loong64 没有官方 alpine 镜像，构建时传 --build-arg BASE_IMAGE=ghcr.io/loong64/alpine:3.25
 ARG BASE_IMAGE=alpine:${ALPINE_VERSION}
 
 ########################################################################
@@ -27,7 +27,7 @@ ARG PIP_MIRROR=""
 ARG GIT_DOMAIN="https://github.com"
 ARG PYCURL_VERSION=7.49.0
 # OpenSSL 3.5 为 LTS（支持至 2030-04），3.5.0+ 原生提供 QUIC API，ngtcp2 1.12+ 可直接对接，
-# 无需已废弃的 quictls fork。Alpine 3.24 的 openssl 已是 3.5.9（与本文件旧版自编版本同号），
+# 无需已废弃的 quictls fork。Alpine 3.25 的 openssl 是 3.5.10（与本文件旧版自编版本同号），
 # 直接用发行版包：省一次全量编译，CA 路径也天然是 /etc/ssl
 ARG CURL_VERSION=8.23.0
 ARG NGTCP2_VERSION=1.26.0

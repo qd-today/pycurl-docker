@@ -78,7 +78,7 @@ on:
       alpine_version:
         description: 'alpine 版本，决定 loong64 的基座 tag 与 wheel 的 cpXX tag'
         type: string
-        default: '3.24'
+        default: '3.25'
       cache_bust:
         description: '缓存 scope 后缀。留空=复用缓存；填任意值=不复用旧层'
         type: string

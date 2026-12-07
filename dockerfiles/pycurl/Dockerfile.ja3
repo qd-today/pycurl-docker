@@ -16,7 +16,7 @@
 # tag 可变，构建时把解析出的 commit 打进日志便于追溯。
 # 该版本仍是 curl 8.23.0 代码线，含 chrome151/152、safari27、firefox153-155 指纹
 # （ECH / ZSTD / PQC / HTTP/3），QUIC 后端为 ngtcp2 + BoringSSL，依赖按上游 pinned 版本静态编译。
-ARG ALPINE_VERSION=3.24
+ARG ALPINE_VERSION=3.25
 ARG BASE_IMAGE=alpine:${ALPINE_VERSION}
 
 ########################################################################

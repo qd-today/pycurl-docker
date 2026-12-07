@@ -14,8 +14,8 @@
 #
 # 出口：
 #   wheelhouse —— FROM scratch，只有 /wheels，供上层 COPY --from / bind mount
-ARG ALPINE_VERSION=3.24
-# loong64 没有官方 alpine 镜像，构建时传 --build-arg BASE_IMAGE=ghcr.io/loong64/alpine:3.24
+ARG ALPINE_VERSION=3.25
+# loong64 没有官方 alpine 镜像，构建时传 --build-arg BASE_IMAGE=ghcr.io/loong64/alpine:3.25
 ARG BASE_IMAGE=alpine:${ALPINE_VERSION}
 # 只用于往 component-versions 里写一行；版本号真源头在 dockerfiles/cryptography
 ARG CRYPTOGRAPHY_VERSION=51.0.1

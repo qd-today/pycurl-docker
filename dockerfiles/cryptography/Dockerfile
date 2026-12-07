@@ -18,8 +18,8 @@
 # 不复用 Alpine 的 py3-cryptography apk：它的 .so 动态链接系统 OpenSSL，wheel 不再
 # 自包含；而且包内 WHEEL 标签是 linux_*（armv7/armhf 还误写成 armv8l），要额外改写
 # 元数据才能用。这里与 pycurl 走同一条 auditwheel 收依赖的路径。
-ARG ALPINE_VERSION=3.24
-# loong64 没有官方 alpine 镜像，构建时传 --build-arg BASE_IMAGE=ghcr.io/loong64/alpine:3.24
+ARG ALPINE_VERSION=3.25
+# loong64 没有官方 alpine 镜像，构建时传 --build-arg BASE_IMAGE=ghcr.io/loong64/alpine:3.25
 ARG BASE_IMAGE=alpine:${ALPINE_VERSION}
 # 版本与 pycurl 的 Dockerfile 必须一致：check_versions.py 会比对所有 Dockerfile 里
 # 同名 ARG 的默认值
@@ -29,9 +29,9 @@ ARG MATURIN_VERSION=1.16.0
 ########################################################################
 # maturin：cryptography 的构建后端，先独立成 stage
 #
-# cryptography 51 的构建后端要求 maturin>=1.14.1,<2，而 Alpine 3.24 的 py3-maturin 只有 1.11.5，
-# 所以必须从 PyPI 取。多数架构有 musllinux wheel，几秒装完；s390x / loong64 没有，
-# 只能从 sdist 现编（s390x 实测 98 分钟）。
+# cryptography 51 的构建后端要求 maturin>=1.14.1,<2。Alpine 3.25 的 py3-maturin 已是 1.14.1-r1，
+# 这里仍从 PyPI 取：版本可控，不受 apk 修订号变化影响。多数架构有 musllinux wheel，
+# 几秒装完；s390x / loong64 没有，只能从 sdist 现编（s390x 实测 98 分钟）。
 #
 # 单独成 stage 的意义就在这里：这段慢可以独占缓存层与 job 超时，不会连累
 # cryptography 本体，也不必每次重建。先试 wheel 再退源码，是为了让有 wheel 的架构
